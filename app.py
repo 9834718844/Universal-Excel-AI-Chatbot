@@ -427,6 +427,125 @@ def resolve_column(df, requested):
 
 
 
+
+def fast_natural_numeric_edit(df, command):
+    """
+    Interpret common plain-language numeric updates locally before calling the LLM.
+    Examples:
+      employee 1 salary increase by 10%
+      increase employee 1 salary by 10%
+      raise employee 1 salary 500
+      employee 1 salary down 5 percent
+    Only updates a single uniquely identified record and a clearly mapped numeric column.
+    """
+    text = command.strip().lower()
+    if not text:
+        return None
+
+    # Identify an entity and numeric record ID in either "employee 1" or "employee id 1" form.
+    entity_id = re.search(
+        r"\b(employee|staff|student|customer|product|record|item)\s+(?:id\s*)?#?\s*(\d+)\b",
+        text,
+    )
+    if not entity_id:
+        entity_id = re.search(r"\b(?:id|record)\s*#?\s*(\d+)\b", text)
+    if not entity_id:
+        return None
+
+    # Recognize natural-language direction words regardless of word order.
+    increase_words = r"\b(increase|increases|increased|raising|raise|raises|raised|boost|boosts|boosted|higher|up|add|adds|added|grow|grows|grown)\b"
+    decrease_words = r"\b(decrease|decreases|decreased|lower|lowers|lowered|reduce|reduces|reduced|cut|cuts|drop|drops|dropped|down)\b"
+    inc = re.search(increase_words, text)
+    dec = re.search(decrease_words, text)
+    if bool(inc) == bool(dec):
+        return None
+    direction = "increase" if inc else "decrease"
+
+    # A numeric amount must be explicitly supplied; percent wording is supported.
+    amount_match = re.search(r"\bby\s*(-?\d+(?:\.\d+)?)\s*(%|percent|percentage)?(?=\s|$|[.,])", text)
+    if not amount_match:
+        amount_match = re.search(r"\b(-?\d+(?:\.\d+)?)\s*(%|percent|percentage)(?=\s|$|[.,])", text)
+    if not amount_match:
+        return None
+    amount = float(amount_match.group(1))
+    is_percent = bool(amount_match.group(2))
+
+    # Infer the intended field from actual headers plus common natural-language aliases.
+    field_aliases = {
+        "salary": ["salary", "pay", "wage", "compensation", "income"],
+        "price": ["price", "cost", "rate", "amount"],
+        "quantity": ["quantity", "qty", "stock", "units"],
+        "age": ["age"],
+        "marks": ["marks", "score", "grade", "points"],
+        "sales": ["sales", "revenue", "turnover"],
+        "profit": ["profit", "earnings"],
+        "discount": ["discount"],
+        "balance": ["balance", "account balance"],
+    }
+    chosen = None
+    for label, terms in field_aliases.items():
+        if any(re.search(rf"\b{re.escape(term)}\b", text) for term in terms):
+            col = resolve_column(df, label)
+            if col is not None:
+                chosen = col
+                break
+    if chosen is None:
+        # Match words in command to a column name after common header-prefix cleanup.
+        normalized_headers = {
+            c: re.sub(r"^(e|emp|employee|staff|student|customer|product)\s+", "",
+                      re.sub(r"[^a-z0-9]+", " ", str(c).lower()).strip())
+            for c in df.columns
+        }
+        mentioned = [
+            c for c, norm in normalized_headers.items()
+            if norm and any(re.search(rf"\b{re.escape(w)}\b", text) for w in norm.split())
+        ]
+        if len(mentioned) == 1:
+            chosen = mentioned[0]
+    if chosen is None:
+        return None
+
+    # Numeric-only updates are appropriate here; don't silently alter text/date fields.
+    if not pd.api.types.is_numeric_dtype(df[chosen]):
+        return None
+
+    id_cols = [
+        c for c in df.columns
+        if re.search(r"(^|[^a-z])(id|employee.?id|staff.?id|student.?id|customer.?id|product.?id|record.?id)([^a-z]|$)", str(c).lower())
+    ]
+    if not id_cols:
+        raise ValueError("I couldn't find a record ID column, so no update was made.")
+    id_cols.sort(key=lambda c: (str(c).lower() in ("id", "e_id"), len(str(c))))
+    id_col = id_cols[0]
+    requested_id = entity_id.group(2) if entity_id.lastindex and entity_id.lastindex >= 2 else entity_id.group(1)
+    numeric_ids = pd.to_numeric(df[id_col], errors="coerce")
+    target = df[numeric_ids == int(requested_id)]
+    if target.empty:
+        target = df[df[id_col].astype(str).str.strip() == str(requested_id)]
+    if len(target) != 1:
+        raise ValueError(f"Record ID {requested_id} matched {len(target)} rows. No update was made.")
+
+    row_idx = target.index[0]
+    old = pd.to_numeric(pd.Series([df.at[row_idx, chosen]]), errors="coerce").iloc[0]
+    if pd.isna(old):
+        raise ValueError(f"The selected value in '{chosen}' isn't numeric. No update was made.")
+    delta = old * amount / 100 if is_percent else amount
+    new_value = old + delta if direction == "increase" else old - delta
+
+    out = df.copy()
+    out.at[row_idx, chosen] = new_value
+    details = pd.DataFrame([{
+        "Row": row_idx,
+        "Column": str(chosen),
+        "Old value": old,
+        "New value": new_value,
+    }])
+    operation_text = "increased" if direction == "increase" else "decreased"
+    amount_text = f"{abs(amount):g}%" if is_percent else f"{abs(amount):g}"
+    summary = f"{chosen} for record {requested_id} {operation_text} by {amount_text}."
+    return out, 1, details, summary
+
+
 def fast_multi_edit_command(df, command):
     """Parse and apply multiple explicit field updates to one identified record."""
     text = command.strip()
@@ -596,7 +715,8 @@ if upload:
             st.session_state.pending_edit = None
             st.session_state.edit_details = None
             try:
-                multi_edit = fast_multi_edit_command(df, command)
+                natural_edit = fast_natural_numeric_edit(df, command)
+                multi_edit = natural_edit if natural_edit is not None else fast_multi_edit_command(df, command)
                 if multi_edit is not None:
                     new_df, count, details, summary = multi_edit
                     st.session_state.pending_edit = new_df
