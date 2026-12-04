@@ -50,7 +50,7 @@ def ask_ai(command, profile):
 You are a careful universal spreadsheet analyst. Dataset profile:
 PROFILE_PLACEHOLDER
 
-You are NOT a Python code generator. Never return Python code, functions, explanations, or markdown. Return exactly ONE valid JSON object and no text before or after it. If unsure, action must be "unsupported".
+You are NOT a Python code generator. Never return Python code, functions, explanations, or markdown. Return exactly ONE valid JSON object and no text before or after it. If unsure about a specific field/value/target, do not guess that part; return a short clarification summary. Do not label a clearly interpretable request "unsupported" merely because it contains multiple clauses.
 Use this exact JSON shape (fill values; use null or [] when not applicable):
 {
   "action": "lookup",
@@ -73,14 +73,19 @@ Use this exact JSON shape (fill values; use null or [] when not applicable):
   "chart_type": null,
   "chart_x": null,
   "chart_y": null,
-  "steps": []
+  "steps": [],
+  "row_values": {},
+  "new_column_value": null
 }
-For a request containing multiple operations, use "steps" as an ordered list. Each step is an object with:
-"operation", "column", "value", "percent", "filters", "summary".
+For a request containing multiple operations, use "steps" as an ordered list. Include every distinct requested change, no matter how many. Before returning, compare the plan against the original command clause by clause and make sure none is omitted. Each step is an object with:
+"operation", "column", "value", "percent", "filters", "summary", "new_column", "formula", "formula_columns", "new_column_value", "row_values".
+If user explicitly asks to add a column, use operation "add_column", exact requested header in new_column, and value in new_column_value (null if blank column requested).
+If user explicitly asks to add a row/record, use operation "add_row" and row_values as a mapping of exact existing headers to values.
+If user explicitly asks for a calculated/formula column, use "add_column_formula", new_column, formula, and formula_columns. Never invent a formula or add a row/column unless the user explicitly asks.
 Each step must identify its own target rows and field. If one step is a lookup/analysis, use action "analysis" and do not mix data edits into it.
-Allowed action: lookup|edit|analysis|chart|unsupported
+Allowed action: lookup|edit|analysis|chart|add_column|add_row|unsupported
 Allowed filters: array of {column, operator, value}, operator equals|contains|greater_than|less_than|greater_equal|less_equal|not_equals|starts_with|ends_with|is_empty|not_empty
-Allowed operation: set_value|increase_percent|decrease_percent|increase_amount|decrease_amount|multiply|divide|sort|remove_duplicates|fill_missing|add_column_formula|rename_column|drop_column|none
+Allowed operation: set_value|increase_percent|decrease_percent|increase_amount|decrease_amount|multiply|divide|sort|remove_duplicates|fill_missing|add_column_formula|add_column|add_row|rename_column|drop_column|none
 Allowed formula: sum|difference|product|ratio|profit|margin_percent
 Allowed aggregate: sum|mean|count|min|max
 Allowed chart: bar|line|scatter|histogram
@@ -161,7 +166,7 @@ USER COMMAND: COMMAND_PLACEHOLDER
         raise RuntimeError(f"AI response could not be parsed ({detail}). Response preview: {preview}")
     if not isinstance(plan, dict):
         raise RuntimeError("AI response was not a JSON object.")
-    if plan.get("action") not in {"lookup", "edit", "analysis", "chart", "unsupported"}:
+    if plan.get("action") not in {"lookup", "edit", "analysis", "chart", "add_column", "add_row", "unsupported"}:
         raise RuntimeError("AI returned an unknown action. Please rephrase the command.")
     plan.setdefault("filters", [])
     plan.setdefault("select_columns", [])
@@ -291,6 +296,9 @@ def validate_plan_columns(df, plan):
             raise ValueError(f"Planned {key.replace('_', ' ')} contains an unknown dataset column.")
     for step in plan.get("steps") or []:
         validate_plan_columns(df, step)
+    row_values = plan.get("row_values") or {}
+    if isinstance(row_values, dict) and any(k not in actual for k in row_values):
+        raise ValueError("A new row references a header that does not exist in this dataset.")
     return plan
 
 
@@ -404,6 +412,34 @@ def execute_edit(df, plan):
         elif formula == "margin_percent": out[name] = (a - b) / a.replace(0, pd.NA) * 100
         else: raise ValueError("Unsupported formula.")
         changed_count = len(out)
+    elif op == "add_column":
+        name = plan.get("new_column")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("A new column header is required.")
+        name = name.strip()
+        if name in out.columns:
+            raise ValueError(f"Column already exists: {name}")
+        fill_value = plan.get("new_column_value")
+        out[name] = fill_value
+        changed_count = len(out)
+        before_after = pd.DataFrame([{
+            "Row": "all", "Column": name, "Old value": "<column absent>",
+            "New value": "<blank>" if fill_value is None else str(fill_value)
+        }])
+    elif op == "add_row":
+        row_values = plan.get("row_values") or {}
+        if not isinstance(row_values, dict):
+            raise ValueError("New row values must be a header-to-value mapping.")
+        unknown = [key for key in row_values if key not in out.columns]
+        if unknown:
+            raise ValueError(f"New row contains unknown headers: {unknown}")
+        new_row = {c: row_values.get(c, pd.NA) for c in out.columns}
+        out = pd.concat([out, pd.DataFrame([new_row], columns=out.columns)], ignore_index=True)
+        changed_count = 1
+        before_after = pd.DataFrame([{
+            "Row": len(out) - 1, "Column": str(c), "Old value": "<new row>",
+            "New value": str(v)
+        } for c, v in row_values.items()])
     else:
         raise ValueError(f"Unsupported edit operation: {op}")
     return out, changed_count, before_after
@@ -1103,6 +1139,27 @@ if upload:
                                 plan = auto_resolve_edit_target(df, plan, command)
                                 validate_plan_columns(df, plan)
                         action = plan.get("action")
+                        if action == "unsupported":
+                            plan = ask_ai(
+                                "Re-read the COMPLETE original request and the actual dataset headers/sample row. "
+                                "Interpret every clause and every requested operation in order. "
+                                "Do not omit any update. Use exact existing headers. If user explicitly asks to add a row, "
+                                "column, or formula, represent that explicitly; never create these without instruction. "
+                                "Return a valid JSON plan and do not use unsupported if the task is clear.\n"
+                                f"Original command: {command}\nDataset profile: {json.dumps(profile, default=str)}"
+                            )
+                            action = plan.get("action")
+                        # A model may incorrectly label an explicit add-row/column request
+                        # as unsupported. Re-ask once with the full command and actual schema.
+                        if action == "unsupported" and re.search(r"\b(add|insert|create|append|new column|new row|new record)\b", command, re.I):
+                            plan = ask_ai(
+                                "Re-analyze the full user request against exact dataset headers. "
+                                "Do not return unsupported for a clear add-row/column request. "
+                                "Only add a row or column when explicitly requested; formula only when explicitly requested. "
+                                "Return valid JSON plan with every requested instruction.\n"
+                                f"Original request: {command}\nDataset profile: {json.dumps(profile, default=str)}"
+                            )
+                            action = plan.get("action")
                         if action == "lookup":
                             result = apply_filters(df, plan.get("filters") or [])
                             requested_cols = plan.get("select_columns") or []
@@ -1121,7 +1178,11 @@ if upload:
                         elif action == "chart":
                             chart_data = apply_filters(df, plan.get("filters") or [])
                             st.session_state.last_result = ("chart", (plan, chart_data), plan.get("summary", "Chart"))
-                        elif action == "edit":
+                        elif action in ("edit", "add_column", "add_row"):
+                            if action == "add_column":
+                                plan["operation"] = "add_column"
+                            elif action == "add_row":
+                                plan["operation"] = "add_row"
                             plan = auto_resolve_edit_target(df, plan, command)
                             validate_plan_columns(df, plan)
                             try:
