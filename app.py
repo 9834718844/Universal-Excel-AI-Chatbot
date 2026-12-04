@@ -1,329 +1,95 @@
-import io
-import json
-import re
-from typing import Any
-
+import io, json, re
 import pandas as pd
 import streamlit as st
 import requests
 
-st.set_page_config(page_title="Universal Excel AI", page_icon="📊", layout="wide")
-st.title("📊 Universal Excel AI Chatbot")
-st.caption("Upload Excel/CSV → AI analyzes the dataset → ask for updates, insights, or charts → preview and download.")
+st.set_page_config(page_title="Universal Excel AI", page_icon="📊", layout="centered")
+st.title("Universal Excel AI Chatbot")
+st.caption("Upload a dataset and ask naturally. The app profiles your data, then searches, analyzes, or prepares edits.")
 
-# Secrets are read from .streamlit/secrets.toml locally or Streamlit Cloud Settings → Secrets.
-# Never hardcode an API token here or commit secrets.toml to GitHub.
+ACCOUNT = st.secrets.get("CLOUDFLARE_ACCOUNT_ID", "")
+TOKEN = st.secrets.get("CLOUDFLARE_API_TOKEN", "")
+MODEL = st.secrets.get("CLOUDFLARE_MODEL", "@cf/meta/llama-3.1-8b-instruct")
+TIMEOUT = 120
 
-# Cloudflare Workers AI settings. Add secrets in Streamlit Cloud or .streamlit/secrets.toml.
-CLOUDFLARE_ACCOUNT_ID = st.secrets.get("CLOUDFLARE_ACCOUNT_ID", "")
-CLOUDFLARE_API_TOKEN = st.secrets.get("CLOUDFLARE_API_TOKEN", "")
-CLOUDFLARE_MODEL = st.secrets.get(
-    "CLOUDFLARE_MODEL", "@cf/meta/llama-3.1-8b-instruct"
-)
-CLOUDFLARE_TIMEOUT = 120
-
-def ask_cloudflare(prompt, profile):
-    if not CLOUDFLARE_ACCOUNT_ID or not CLOUDFLARE_API_TOKEN:
-        raise RuntimeError(
-            "Cloudflare AI is not configured. Add CLOUDFLARE_ACCOUNT_ID and "
-            "CLOUDFLARE_API_TOKEN to Streamlit Secrets."
-        )
-
-    system = f"""
-You are an Excel data analyst and command planner. Dataset metadata:
-{json.dumps(profile, default=str)}
-
-Return ONLY valid JSON, no markdown, with keys:
-intent: one of "edit", "insight", "chart", "unsupported"
-summary: short plain-English result/request description
-operation: one of "set_value", "increase_percent", "decrease_percent", "filter", "sort",
-"add_column_formula", "drop_column", "rename_column", "remove_duplicates", "fill_missing",
-"add_row", "none"
-column: exact existing column name or null
-value: scalar value or null
-percent: number or null
-filter_column: exact column or null
-filter_operator: one of "equals", "contains", "greater_than", "less_than", "not_equals" or null
-filter_value: scalar or null
-sort_ascending: boolean or null
-new_column: name or null
-formula: one of "sum", "difference", "product", "ratio", "profit", "margin_percent" or null
-formula_columns: list of exact column names
-row_values: object with exact column names and values or null
-chart_type: "bar", "line", "scatter", "histogram", "pie" or null
-chart_x: exact column name or null
-chart_y: exact numeric column name or null
-insight_request: concise analysis question or null
-
-Rules:
-- Use only columns listed in metadata.
-- Never invent data or column names.
-- If prompt is unclear or asks a risky/destructive operation, choose unsupported and explain.
-- For edits, use a clear operation and required fields. For profit/loss, use an existing profit/revenue/cost column if present; don't assume profit can be calculated without required fields.
-- For a chart request, select suitable columns based on request and data types.
-"""
-    url = (
-        "https://api.cloudflare.com/client/v4/accounts/"
-        f"{CLOUDFLARE_ACCOUNT_ID}/ai/run/{CLOUDFLARE_MODEL}"
-    )
-    headers = {
-        "Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}",
-        "Content-Type": "application/json",
-    }
-    # Use the prompt format verified in the standalone Cloudflare API test.
-    payload = {
-        "prompt": system + "\n\nUSER COMMAND: " + prompt + "\nReturn only the JSON object.",
-        "temperature": 0,
-        "max_tokens": 1200,
-    }
-
-    try:
-        response = requests.post(
-            url, headers=headers, json=payload, timeout=CLOUDFLARE_TIMEOUT
-        )
-        if response.status_code != 200:
-            # Avoid displaying credentials; Cloudflare error body may contain diagnostics.
-            raise RuntimeError(
-                f"Cloudflare AI returned HTTP {response.status_code}. "
-                "Check Account ID, token permissions, model name, and quota."
-            )
-        body = response.json()
-        result = body.get("result", {})
-        raw = result.get("response") or result.get("text")
-        if not raw and isinstance(result.get("choices"), list):
-            raw = result["choices"][0].get("message", {}).get("content")
-        if not raw:
-            raise RuntimeError("Cloudflare returned no text response. Check the model/API response.")
-        raw = str(raw).strip()
-        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()
-        # Parse the first JSON object even if the model adds extra text afterward.
-        decoder = json.JSONDecoder()
-        start = raw.find("{")
-        if start < 0:
-            raise RuntimeError("AI response did not contain a JSON object. Try again.")
-        try:
-            plan, _end = decoder.raw_decode(raw[start:])
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(
-                f"AI response JSON could not be parsed ({exc.msg}). Try a clearer command."
-            )
-        if not isinstance(plan, dict):
-            raise RuntimeError("AI response must be a JSON object. Try again.")
-        return plan
-
-    except requests.Timeout:
-        raise RuntimeError("Cloudflare AI timed out. Try again or use a shorter command.")
-    except requests.RequestException as exc:
-        raise RuntimeError("Could not connect to Cloudflare AI. Check your internet connection and Cloudflare endpoint.")
-
-def load_file(upload):
-    ext = upload.name.lower()
-    if ext.endswith(".csv"):
-        return pd.read_csv(upload)
-    if ext.endswith(".xlsx") or ext.endswith(".xls"):
-        xls = pd.ExcelFile(upload)
-        sheet = st.selectbox("Select worksheet", xls.sheet_names)
+def read_upload(file):
+    name = file.name.lower()
+    if name.endswith(".csv"):
+        return pd.read_csv(file)
+    if name.endswith((".xlsx", ".xls")):
+        xls = pd.ExcelFile(file)
+        sheet = st.selectbox("Worksheet", xls.sheet_names) if len(xls.sheet_names) > 1 else xls.sheet_names[0]
         return pd.read_excel(xls, sheet_name=sheet)
-    raise ValueError("Upload an Excel (.xlsx/.xls) or CSV file.")
+    raise ValueError("Upload .xlsx, .xls, or .csv")
 
-def dataset_profile(df):
-    numeric = list(df.select_dtypes(include="number").columns)
-    dates = [c for c in df.columns if pd.api.types.is_datetime64_any_dtype(df[c])]
-    categorical = [c for c in df.columns if c not in numeric and c not in dates]
-    sample = df.head(5).replace({pd.NA: None}).to_dict(orient="records")
+def profile_data(df):
     return {
-        "rows": int(len(df)),
-        "columns": list(map(str, df.columns)),
-        "numeric_columns": numeric,
-        "date_columns": dates,
-        "categorical_columns": categorical,
-        "missing_values": {str(k): int(v) for k, v in df.isna().sum().items()},
-        "sample_rows": sample,
-        "summary": df.describe(include="all").to_string()
+        "row_count": int(len(df)), "column_names": [str(c) for c in df.columns],
+        "data_types": {str(c): str(df[c].dtype) for c in df.columns},
+        "numeric_columns": [str(c) for c in df.select_dtypes(include="number").columns],
+        "missing_by_column": {str(c): int(n) for c, n in df.isna().sum().items()},
+        "sample_records": df.head(3).astype(object).where(pd.notna(df.head(3)), None).to_dict("records")
     }
 
-def execute_plan(df, plan):
-    out = df.copy()
-    op = plan.get("operation")
-    col = plan.get("column")
-    val = plan.get("value")
-    changed = 0
-
-    if op == "set_value":
-        if col not in out.columns: raise ValueError("Column not found.")
-        mask = pd.Series(True, index=out.index)
-        fc = plan.get("filter_column")
-        if fc and fc in out.columns:
-            mask = out[fc].astype(str).str.contains(str(plan.get("filter_value", "")), case=False, na=False)
-        out.loc[mask, col] = val
-        changed = int(mask.sum())
-    elif op in ("increase_percent", "decrease_percent"):
-        if col not in out.columns: raise ValueError("Column not found.")
-        out[col] = pd.to_numeric(out[col], errors="coerce")
-        pct = float(plan.get("percent") or 0) / 100
-        out[col] = out[col] * (1 + pct if op == "increase_percent" else 1 - pct)
-        changed = int(out[col].notna().sum())
-    elif op == "filter":
-        fc = plan.get("filter_column") or col
-        if fc not in out.columns: raise ValueError("Filter column not found.")
-        fv = plan.get("filter_value")
-        operator = plan.get("filter_operator", "equals")
-        s = out[fc]
-        if operator == "equals": mask = s.astype(str).str.lower() == str(fv).lower()
-        elif operator == "not_equals": mask = s.astype(str).str.lower() != str(fv).lower()
-        elif operator == "contains": mask = s.astype(str).str.contains(str(fv), case=False, na=False)
-        elif operator == "greater_than": mask = pd.to_numeric(s, errors="coerce") > float(fv)
-        elif operator == "less_than": mask = pd.to_numeric(s, errors="coerce") < float(fv)
-        else: raise ValueError("Unsupported filter operator.")
-        out = out[mask]
-        changed = len(df) - len(out)
-    elif op == "sort":
-        if col not in out.columns: raise ValueError("Sort column not found.")
-        out = out.sort_values(col, ascending=bool(plan.get("sort_ascending", True)))
-        changed = len(out)
-    elif op == "drop_column":
-        if col not in out.columns: raise ValueError("Column not found.")
-        out = out.drop(columns=[col]); changed = len(df)
-    elif op == "rename_column":
-        new_name = plan.get("new_column")
-        if col not in out.columns or not new_name: raise ValueError("Column/name missing.")
-        out = out.rename(columns={col: str(new_name)}); changed = len(out)
-    elif op == "remove_duplicates":
-        before = len(out); out = out.drop_duplicates(); changed = before - len(out)
-    elif op == "fill_missing":
-        if col not in out.columns: raise ValueError("Column not found.")
-        out[col] = out[col].fillna(val); changed = int(df[col].isna().sum())
-    elif op == "add_column_formula":
-        name = plan.get("new_column")
-        cols = plan.get("formula_columns") or []
-        if not name or any(c not in out.columns for c in cols): raise ValueError("Formula column or source columns missing.")
-        nums = [pd.to_numeric(out[c], errors="coerce") for c in cols]
-        formula = plan.get("formula")
-        if formula == "sum" and len(nums) >= 2: out[name] = nums[0] + nums[1]
-        elif formula == "difference" and len(nums) >= 2: out[name] = nums[0] - nums[1]
-        elif formula == "product" and len(nums) >= 2: out[name] = nums[0] * nums[1]
-        elif formula == "ratio" and len(nums) >= 2: out[name] = nums[0] / nums[1].replace(0, pd.NA)
-        elif formula == "profit" and len(nums) >= 2: out[name] = nums[0] - nums[1]
-        elif formula == "margin_percent" and len(nums) >= 2: out[name] = (nums[0] - nums[1]) / nums[0].replace(0, pd.NA) * 100
-        else: raise ValueError("Unsupported formula or insufficient columns.")
-        changed = len(out)
-    elif op == "add_row":
-        row = plan.get("row_values") or {}
-        out = pd.concat([out, pd.DataFrame([row])], ignore_index=True)
-        changed = 1
-    else:
-        raise ValueError("This command isn't a supported Excel edit. Try a more specific prompt.")
-    return out, changed
-
-def make_excel(df, filename):
-    output = io.BytesIO()
-    if filename.lower().endswith(".csv"):
-        df.to_csv(output, index=False)
-        mime = "text/csv"
-        name = "updated_data.csv"
-    else:
-        with pd.ExcelWriter(output, engine="openpyxl") as writer:
-            df.to_excel(writer, index=False, sheet_name="Updated Data")
-        mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        name = "updated_data.xlsx"
-    return output.getvalue(), mime, name
-
-upload = st.file_uploader("Upload any Excel or CSV dataset", type=["xlsx", "xls", "csv"])
-if upload:
+def ask_ai(command, profile):
+    if not ACCOUNT or not TOKEN:
+        raise RuntimeError("Cloudflare AI credentials are missing. Add Account ID and API Token in Streamlit Secrets.")
+    instructions = f"""
+You are an accurate universal spreadsheet analyst. Use the dataset profile below and interpret the user's natural-language command.
+PROFILE: {json.dumps(profile, default=str)}
+Return ONE valid JSON object only, no markdown, with these keys:
+action: "lookup" | "edit" | "analysis" | "chart" | "unsupported"
+summary: concise result description
+filters: array of objects {{ "column": exact column name, "operator": "equals|contains|greater_than|less_than|not_equals", "value": scalar }}
+select_columns: array of exact columns or []
+operation: "set_value|increase_percent|decrease_percent|sort|remove_duplicates|fill_missing|add_column_formula|rename_column|drop_column|none"
+column: exact column name or null
+value: scalar or null
+percent: number or null
+new_column: string or null
+formula: "sum|difference|product|ratio|profit|margin_percent" or null
+formula_columns: exact column names list or []
+sort_ascending: true/false/null
+sort_column: exact column or null
+limit: integer or null
+group_by: exact column or null
+aggregate_column: exact numeric column or null
+aggregate: "sum|mean|count|min|max" or null
+chart_type: "bar|line|scatter|histogram" or null
+chart_x: exact column or null
+chart_y: exact numeric column or null
+Rules:
+- "show/find/get/list/which/how many" means lookup or analysis, NEVER edit.
+- If user asks for one row/employee/product/student by ID, use a filter on the matching ID-like column; use available names/columns only.
+- "first name" or "salary" selects that exact or closest matching column based on listed columns; select only requested columns.
+- "how many" is analysis with count, optionally filtered.
+- Updates require clear edit intent. Use filters to target rows; if target is ambiguous, do not edit and explain in summary.
+- Never invent column names, values, or filters. For an unclear command use unsupported.
+- For analysis use group_by/aggregate when appropriate; otherwise leave them null and summarize request.
+- For edit commands, do not apply a broad change unless user explicitly requests all rows.
+USER COMMAND: {command}
+"""
+    url = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT}/ai/run/{MODEL}"
+    response = requests.post(url, headers={"Authorization": f"Bearer {TOKEN}", "Content-Type":"application/json"},
+        json={"prompt": instructions, "temperature":0, "max_tokens":1400}, timeout=TIMEOUT)
+    if response.status_code != 200:
+        raise RuntimeError(f"Cloudflare API error HTTP {response.status_code}. Check credentials, model permissions, or quota.")
+    body = response.json()
+    result = body.get("result") or {}
+    raw = result.get("response") or result.get("text")
+    if not raw and result.get("choices"):
+        raw = result["choices"][0].get("message", {}).get("content")
+    if not raw:
+        raise RuntimeError("AI provider returned an empty response. Try again or check the model/API.")
+    raw = str(raw).strip()
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()
+    start = raw.find("{")
+    if start < 0:
+        raise RuntimeError("AI response did not contain a JSON object.")
     try:
-        if "uploaded_signature" not in st.session_state or st.session_state.uploaded_signature != f"{upload.name}:{upload.size}":
-            df = load_file(upload)
-            st.session_state.df = df
-            st.session_state.original_df = df.copy()
-            st.session_state.uploaded_signature = f"{upload.name}:{upload.size}"
-            st.session_state.profile = dataset_profile(df)
-            st.session_state.pending_df = None
-        df = st.session_state.df
-        profile = st.session_state.profile
-
-        st.success(f"Detected dataset: {len(df):,} rows × {len(df.columns)} columns")
-        st.subheader("Automatic data profile")
-        st.write("**Columns:**", ", ".join(map(str, df.columns)))
-        st.write("**Numeric fields:**", ", ".join(profile["numeric_columns"]) or "None")
-        st.write("**Likely dataset type:**")
-        try:
-            classification = ask_cloudflare("Identify the dataset category (employee, student, sales/product, finance, inventory, or other). Explain briefly.", profile)
-            st.info(classification.get("summary", "Dataset analyzed."))
-        except Exception:
-            st.info("Dataset profile generated. Cloudflare AI category detection could not be completed; check your Secrets and connection.")
-        with st.expander("View uploaded data"):
-            st.dataframe(df.head(100), use_container_width=True)
-
-        st.subheader("Ask for an update, insight, or dashboard")
-        prompt = st.text_input("Your command", placeholder="Increase product price by 5%, show top 10 products by profit, or create a sales dashboard")
-        if st.button("Run AI command", type="primary"):
-            try:
-                plan = ask_cloudflare(prompt, profile)
-                st.session_state.last_plan = plan
-                if plan.get("intent") == "edit" and plan.get("operation") not in ("none", None):
-                    new_df, count = execute_plan(df, plan)
-                    st.session_state.pending_df = new_df
-                    st.session_state.pending_message = f"{plan.get('summary','Update prepared')}. Affected rows/records: {count:,}."
-                    st.session_state.pending_count = count
-                elif plan.get("intent") == "chart":
-                    st.session_state.chart_plan = plan
-                elif plan.get("intent") == "insight":
-                    st.session_state.insight_plan = plan
-                else:
-                    st.warning(plan.get("summary", "Please make the command more specific."))
-            except Exception as e:
-                st.error(f"AI command failed: {e}")
-
-        if st.session_state.get("pending_df") is not None:
-            st.success(st.session_state.get("pending_message", "Preview ready"))
-            st.subheader("Preview of proposed result")
-            st.dataframe(st.session_state.pending_df.head(100), use_container_width=True)
-            if st.button("Apply update to current session", type="primary"):
-                st.session_state.df = st.session_state.pending_df.copy()
-                st.session_state.pending_df = None
-                st.success("Update applied to the in-app dataset. Download the updated file below.")
-                st.rerun()
-
-        if st.session_state.get("insight_plan"):
-            st.subheader("Data insight")
-            question = st.session_state.insight_plan.get("insight_request") or prompt
-            st.write(f"Requested analysis: {question}")
-            st.dataframe(df.describe(include="all").transpose(), use_container_width=True)
-            numeric = df.select_dtypes(include="number")
-            if not numeric.empty:
-                st.write("Numeric data overview")
-                st.bar_chart(numeric.mean(numeric_only=True))
-            st.session_state.insight_plan = None
-
-        if st.session_state.get("chart_plan"):
-            cp = st.session_state.chart_plan
-            x, y = cp.get("chart_x"), cp.get("chart_y")
-            st.subheader("Dashboard / visualization")
-            if x in df.columns and y in df.columns:
-                chart_df = df[[x, y]].copy()
-                chart_df[y] = pd.to_numeric(chart_df[y], errors="coerce")
-                chart_df = chart_df.dropna()
-                if cp.get("chart_type") == "scatter":
-                    st.scatter_chart(chart_df, x=x, y=y)
-                elif cp.get("chart_type") == "line":
-                    st.line_chart(chart_df.set_index(x)[y])
-                else:
-                    st.bar_chart(chart_df.set_index(x)[y])
-            elif y in df.columns:
-                st.histogram if False else st.bar_chart(pd.to_numeric(df[y], errors="coerce").dropna())
-            else:
-                st.warning("AI couldn't choose valid chart columns. Ask for a chart and name the columns.")
-            st.session_state.chart_plan = None
-
-        st.subheader("Download your current data")
-        data, mime, name = make_excel(st.session_state.df, upload.name)
-        st.download_button("Download updated Excel/CSV", data=data, file_name=name, mime=mime)
-    except Exception as e:
-        st.error(f"File/data error: {e}")
-
-st.sidebar.markdown("### Cloud AI status")
-st.sidebar.caption(f"Provider: Cloudflare Workers AI")
-st.sidebar.caption(f"Model: {CLOUDFLARE_MODEL}")
-st.sidebar.caption("AI inference runs on Cloudflare; this app does not require Ollama running locally.")
-st.sidebar.markdown("### Example commands")
-st.sidebar.code("Classify this dataset\\nShow missing values\\nIncrease salary by 10%\\nFilter department = Sales\\nAdd profit = revenue - cost\\nShow top products by profit\\nCreate a bar chart of sales by region")
+        plan, _ = json.JSONDecoder().raw_decode(raw[start:])
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"AI returned malformed JSON ({e.msg}). Please retry.")
+    if not isinstance(plan, dict):
+        raise RuntimeError("AI response was not a JSON object.")
+    return plan
