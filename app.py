@@ -31,6 +31,11 @@ def profile_data(df):
     return {
         "row_count": int(len(df)),
         "column_names": [str(c) for c in df.columns],
+        "header_analysis": {
+            "headers_as_uploaded": [str(c) for c in df.columns],
+            "normalized_headers": {str(c): re.sub(r"[^a-z0-9]+", " ", str(c).casefold()).strip() for c in df.columns},
+            "first_data_row": df.head(1).astype(object).where(pd.notna(df.head(1)), None).to_dict("records"),
+        },
         "data_types": {str(c): str(df[c].dtype) for c in df.columns},
         "numeric_columns": [str(c) for c in df.select_dtypes(include="number").columns],
         "missing_by_column": {str(c): int(n) for c, n in df.isna().sum().items()},
@@ -87,7 +92,8 @@ Natural-language understanding:
 - Understand commands phrased as goals, not formal instructions: "salary 10% higher", "make employee 1 age 42", "employee 1 should be Rohan", "put Sales for department", "take 500 off price", and similar everyday expressions.
 - Distinguish SET from INCREASE/DECREASE: "salary to 50000" sets a value; "salary by 5000" or "salary 10% higher" changes the current value; "salary 5000 less" decreases it. Never treat an increment as a replacement value.
 - Never claim all requested operations were completed unless each one was parsed, validated, and executed.
-- The uploaded file may describe employees, customers, products, students, inventory, finance, sales, or any other domain. Infer the context from its actual columns and sample records; never assume one fixed dataset type.
+- FIRST inspect the uploaded file's exact header row/column names and sample first data row. Treat the headers as the schema for all field and ID matching. Normalize spaces, underscores, prefixes, abbreviations, and common units/currency suffixes where safe (e.g. Selling_Price_INR maps to "selling price").
+- The uploaded file may describe employees, customers, products, students, inventory, finance, sales, parts, orders, or any other domain. Infer the context from its actual headers and sample records; never assume one fixed dataset type.
 - Map everyday phrases: "go up/raise/make higher/add to" = increase; "bring down/reduce/lower/cut" = decrease; "same as/matches/equal" = equals; "more than/higher/above" = greater_than; "less than/lower/below" = less_than; "different from/not equal" = not_equals; "at least/no less than" = greater_equal; "at most/no more than" = less_equal.
 - Understand arithmetic requests (add, subtract, multiply, divide, percentage increase/decrease, total, difference, average), relational requests (greater/less/equal/not equal/range comparisons), and logical requests (and, or, not) using available columns.
 - "Compare A with B" means analysis, not an edit, unless the user explicitly asks to change data.
@@ -871,6 +877,153 @@ def fast_multi_edit_command(df, command):
     rec_id = entity_match.group(1) if entity_match else str(row_idx)
     return out, len(details), details_df, f"Updated record {rec_id}: {len(details)} field(s) changed."
 
+
+def fast_header_aware_edit(df, command):
+    """
+    Header-first local command interpreter:
+    inspect actual uploaded column names, locate a uniquely identified record,
+    map natural field wording to a real column, and apply a clear SET update.
+    This handles generic entities (product, employee, student, order, part, etc.)
+    based on the workbook's own headers instead of a fixed dataset schema.
+    """
+    text = command.strip()
+    lower = text.casefold()
+    if not re.search(r"\b(update|change|set|edit|modify|make|replace|put)\b", lower):
+        return None
+
+    # Extract entity + record identifier (e.g. product 1001, order ID A-22).
+    entity_match = re.search(
+        r"\b(?:(?:update|change|set|edit|modify|make|replace|put)\s+)?([a-z][a-z0-9_-]{1,30})\s+(?:id\s*)?#?\s*([a-z0-9][a-z0-9_-]*)\b",
+        lower
+    )
+    if not entity_match:
+        return None
+    entity, requested_id = entity_match.group(1), entity_match.group(2)
+
+    # Inspect the actual workbook headers for identifier columns.
+    id_cols = []
+    for col in df.columns:
+        norm = re.sub(r"[^a-z0-9]+", " ", str(col).casefold()).strip()
+        if re.search(r"\b(id|code|number|no)\b", norm):
+            id_cols.append(col)
+
+    if not id_cols:
+        return None
+
+    # Prefer an ID header that mentions the command's entity (Product_ID, Employee ID, etc.).
+    scored = []
+    for col in id_cols:
+        norm = re.sub(r"[^a-z0-9]+", " ", str(col).casefold()).strip()
+        score = int(entity in norm)
+        if norm in ("id", "record id", "code", "number"):
+            score += 0.25
+        scored.append((score, col))
+    best_score = max(x[0] for x in scored)
+    best = [c for score, c in scored if score == best_score]
+    if len(best) != 1:
+        if len(id_cols) == 1:
+            best = id_cols
+        else:
+            return None
+    id_col = best[0]
+    series = df[id_col].astype(str).str.strip().str.casefold()
+    target = df[series == requested_id.casefold()]
+    if target.empty:
+        numeric_id = pd.to_numeric(pd.Series([requested_id]), errors="coerce").iloc[0]
+        if pd.notna(numeric_id):
+            target = df[pd.to_numeric(df[id_col], errors="coerce") == numeric_id]
+    if len(target) != 1:
+        return None
+
+    # Build header vocabulary from the actual file. Remove common unit/currency suffixes
+    # so "selling price" can map to Selling_Price_INR, and "stock" to Stock_Quantity.
+    stop_words = {"inr", "usd", "eur", "gbp", "rs", "rupees", "percent", "percentage"}
+    alias_map = {
+        "selling price": ["selling price", "sale price", "sell price", "price"],
+        "cost price": ["cost price", "purchase price", "buying price", "cost"],
+        "stock quantity": ["stock quantity", "stock", "quantity", "qty", "units"],
+        "product name": ["product name", "item name", "name", "description"],
+        "profit": ["profit", "profit per unit", "earnings"],
+        "revenue": ["revenue", "sales", "turnover"],
+        "salary": ["salary", "pay", "wage", "compensation"],
+        "first name": ["first name", "firstname", "given name", "forename"],
+        "last name": ["last name", "lastname", "surname", "family name"],
+        "department": ["department", "dept", "division", "team"],
+        "age": ["age", "years old"],
+        "email": ["email", "e mail"],
+        "marks": ["marks", "score", "grade", "points"],
+        "status": ["status", "state"],
+        "category": ["category", "type"],
+        "supplier": ["supplier", "vendor"],
+        "rating": ["rating", "review score"],
+        "date": ["date", "joining date", "order date"],
+    }
+
+    def norm_header(col):
+        return re.sub(r"[^a-z0-9]+", " ", str(col).casefold()).strip()
+
+    candidates = []
+    for col in df.columns:
+        if col == id_col:
+            continue
+        header = norm_header(col)
+        tokens = [w for w in header.split() if w not in stop_words and w not in {"employee", "product", "student", "customer", "order", "part", "e"}]
+        cleaned = " ".join(tokens)
+        phrases = {header, cleaned}
+        for canonical, aliases in alias_map.items():
+            alias_tokens = [re.sub(r"[^a-z0-9]+", " ", a.casefold()).strip() for a in aliases]
+            if cleaned == canonical or cleaned in alias_tokens or any(a == cleaned for a in alias_tokens):
+                phrases.update(aliases)
+                phrases.add(canonical)
+        # Detect header phrase in command with word boundaries, favor longest specific header.
+        matched = [p for p in phrases if p and re.search(rf"(?<![a-z0-9]){re.escape(p)}(?![a-z0-9])", lower)]
+        if matched:
+            candidates.append((max(map(len, matched)), col, matched))
+    if not candidates:
+        return None
+    candidates.sort(reverse=True, key=lambda x: x[0])
+    longest = candidates[0][0]
+    selected = [x for x in candidates if x[0] == longest]
+    if len(selected) != 1:
+        return None
+    col = selected[0][1]
+
+    # Parse a clear new value after "to/as/="; keep textual values supported too.
+    value_match = re.search(r"(?:\bto\b|\bas\b|=)\s*(.+?)\s*(?:please)?$", text, flags=re.I)
+    if not value_match:
+        return None
+    raw_value = value_match.group(1).strip(" '\".,;")
+    if not raw_value:
+        return None
+
+    # If a second field/update clause follows, leave it to the multi-field parser
+    # rather than accidentally swallowing the rest of the sentence into this value.
+    if re.search(r"\b(and|also|with|then)\b", raw_value, flags=re.I):
+        return None
+
+    value = raw_value
+    if pd.api.types.is_numeric_dtype(df[col]):
+        numeric = pd.to_numeric(pd.Series([raw_value]), errors="coerce").iloc[0]
+        if pd.isna(numeric):
+            return None
+        value = numeric
+    elif pd.api.types.is_bool_dtype(df[col]):
+        if raw_value.casefold() in {"true", "yes", "1", "active"}:
+            value = True
+        elif raw_value.casefold() in {"false", "no", "0", "inactive"}:
+            value = False
+        else:
+            return None
+
+    row_idx = target.index[0]
+    old_value = df.at[row_idx, col]
+    updated = df.copy()
+    updated.at[row_idx, col] = value
+    detail = pd.DataFrame([{
+        "Row": row_idx, "Column": str(col), "Old value": str(old_value), "New value": str(value)
+    }])
+    return updated, 1, detail, f"Updated record {requested_id}: {col} changed."
+
 upload = st.file_uploader("Upload Excel, CSV, or workbook data", type=["xlsx", "xls", "csv"])
 if upload:
     try:
@@ -895,7 +1048,9 @@ if upload:
             st.session_state.pending_edit = None
             st.session_state.edit_details = None
             try:
-                natural_edit = fast_natural_numeric_edit(df, command)
+                # Header-first local understanding: use actual uploaded columns and ID fields.
+                header_edit = fast_header_aware_edit(df, command)
+                natural_edit = header_edit if header_edit is not None else fast_natural_numeric_edit(df, command)
                 multi_edit = natural_edit if natural_edit is not None else fast_multi_edit_command(df, command)
                 if multi_edit is not None:
                     new_df, count, details, summary = multi_edit
