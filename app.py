@@ -77,6 +77,12 @@ Allowed aggregate: sum|mean|count|min|max
 Allowed chart: bar|line|scatter|histogram
 Natural-language understanding:
 - Interpret the complete sentence, simple everyday wording, synonyms, spelling variations, and conversational phrasing. Do not require technical terms or fixed prompt templates.
+- Analyze the entire user command word by word and clause by clause before choosing an action. Preserve every requested condition, field, calculation, and change; do not silently ignore later clauses.
+- A single command may contain several independent operations or several field updates. Plan for ALL requested steps in their original meaning and order. If the current plan schema cannot safely represent all steps, choose unsupported and explain briefly rather than execute only the first.
+- For multi-field edits, extract every field/value pair, including phrases connected by "and", "also", "with", commas, or simple wording such as "name Rohan, age 42". Validate all targets and values before applying any changes; apply all or none.
+- Understand commands phrased as goals, not formal instructions: "salary 10% higher", "make employee 1 age 42", "employee 1 should be Rohan", "put Sales for department", "take 500 off price", and similar everyday expressions.
+- Distinguish SET from INCREASE/DECREASE: "salary to 50000" sets a value; "salary by 5000" or "salary 10% higher" changes the current value; "salary 5000 less" decreases it. Never treat an increment as a replacement value.
+- Never claim all requested operations were completed unless each one was parsed, validated, and executed.
 - The uploaded file may describe employees, customers, products, students, inventory, finance, sales, or any other domain. Infer the context from its actual columns and sample records; never assume one fixed dataset type.
 - Map everyday phrases: "go up/raise/make higher/add to" = increase; "bring down/reduce/lower/cut" = decrease; "same as/matches/equal" = equals; "more than/higher/above" = greater_than; "less than/lower/below" = less_than; "different from/not equal" = not_equals; "at least/no less than" = greater_equal; "at most/no more than" = less_equal.
 - Understand arithmetic requests (add, subtract, multiply, divide, percentage increase/decrease, total, difference, average), relational requests (greater/less/equal/not equal/range comparisons), and logical requests (and, or, not) using available columns.
@@ -467,6 +473,19 @@ def fast_natural_numeric_edit(df, command):
         amount_match = re.search(r"\b(-?\d+(?:\.\d+)?)\s*(%|percent|percentage)(?=\s|$|[.,])", text)
     if not amount_match:
         return None
+    # If the command continues with another field/operation, let the multi-field
+    # parser handle the complete sentence rather than applying only its first clause.
+    trailing_text = text[amount_match.end():]
+    if re.search(r"\b(and|with|also|then|plus)\b", trailing_text):
+        possible_field_terms = [
+            "first name", "last name", "age", "department", "dept", "email",
+            "city", "state", "salary", "pay", "price", "cost", "quantity",
+            "qty", "marks", "score", "sales", "profit", "discount", "balance",
+            "status", "category", "title", "date"
+        ]
+        if any(re.search(rf"\b{re.escape(term)}\b", trailing_text) for term in possible_field_terms):
+            return None
+
     amount = float(amount_match.group(1))
     is_percent = bool(amount_match.group(2))
 
@@ -546,150 +565,190 @@ def fast_natural_numeric_edit(df, command):
     return out, 1, details, summary
 
 
+
 def fast_multi_edit_command(df, command):
-    """Parse and apply multiple explicit field updates to one identified record."""
+    """Interpret and atomically apply multiple natural-language field updates to one record."""
     text = command.strip()
     lower = text.lower()
-    if not re.search(r"\b(update|change|set|replace)\b", lower):
-        return None
-
-    id_match = re.search(
-        r"\b(?:employee|staff|student|customer|product|record|item)\s+(?:id\s*)?#?\s*(\d+)\b",
+    entity_match = re.search(
+        r"\b(?:employee|staff|student|customer|product|record|item|person)\s+(?:id\s*)?#?\s*(\d+)\b",
         lower,
     )
-    if not id_match:
-        id_match = re.search(r"\b(?:id|record)\s*#?\s*(\d+)\b", lower)
+    if not entity_match:
+        entity_match = re.search(r"\b(?:id|record)\s*#?\s*(\d+)\b", lower)
+    if not re.search(r"\b(update|change|set|replace|make|put|edit)\b", lower) and not entity_match:
+        return None
 
-    # Support commands like "update employee first name to Rohan and last name to Koravi"
-    # by targeting the first row when no explicit record number is supplied.
-    id_cols = [
-        c for c in df.columns
-        if re.search(r"(^|[^a-z])(id|employee.?id|staff.?id|student.?id|customer.?id|product.?id)([^a-z]|$)", str(c).lower())
-    ]
-    if id_match:
+    id_cols = [c for c in df.columns if re.search(
+        r"(^|[^a-z])(id|employee.?id|staff.?id|student.?id|customer.?id|product.?id|record.?id)([^a-z]|$)",
+        str(c).lower()
+    )]
+    if entity_match:
         if not id_cols:
-            raise ValueError("Could not find an ID column to identify the requested record.")
-        id_cols.sort(key=lambda c: (str(c).lower() in ("id", "e_id"), len(str(c))))
+            raise ValueError("No ID column was found; no changes were made.")
+        id_cols.sort(key=lambda c: (str(c).lower() not in ("id", "e_id"), len(str(c))))
         id_col = id_cols[0]
         numeric_ids = pd.to_numeric(df[id_col], errors="coerce")
-        target = df[numeric_ids == int(id_match.group(1))]
+        target = df[numeric_ids == int(entity_match.group(1))]
         if target.empty:
-            target = df[df[id_col].astype(str).str.strip() == id_match.group(1)]
+            target = df[df[id_col].astype(str).str.strip() == entity_match.group(1)]
     else:
-        # For entity-wide phrasing without an ID (e.g. "update employee first name..."),
-        # retain the app's existing behavior of targeting the first displayed record.
-        # Users should include an ID when they mean a specific different record.
-        if not re.search(r"\b(employee|staff|student|customer|product|record|item)\b", lower):
+        if not re.search(r"\b(employee|staff|student|customer|product|record|item|person)\b", lower):
             return None
-        if df.empty:
-            raise ValueError("The uploaded dataset has no records to update.")
+        if len(df) == 0:
+            raise ValueError("Dataset has no rows; no changes were made.")
         target = df.iloc[[0]]
 
     if len(target) != 1:
-        raise ValueError(f"Command matched {len(target)} rows; update cancelled to avoid changing the wrong record.")
+        raise ValueError(f"Record identifier matched {len(target)} rows. No changes were made.")
+
+    # Canonicalize real headers, then add commonly spoken aliases.
+    def norm_header(col):
+        n = re.sub(r"[^a-z0-9]+", " ", str(col).lower()).strip()
+        n = re.sub(r"^(employee|emp|staff|student|customer|product|e)\s+", "", n)
+        n = re.sub(r"\bf\s+name\b", "first name", n)
+        n = re.sub(r"\bl\s+name\b", "last name", n)
+        n = re.sub(r"\bf\b", "first", n)
+        n = re.sub(r"\bl\b", "last", n)
+        return n.strip()
 
     aliases = {
-        "first name": ["first name", "firstname", "given name"],
+        "first name": ["first name", "firstname", "given name", "forename"],
         "last name": ["last name", "lastname", "surname", "family name"],
-        "department": ["department", "dept"],
-        "salary": ["salary", "pay", "wage"],
-        "email": ["email", "e-mail"],
-        "age": ["age"],
-        "city": ["city"],
-        "category": ["category"],
+        "department": ["department", "dept", "team", "division"],
+        "salary": ["salary", "pay", "wage", "compensation", "income"],
+        "email": ["email", "e mail", "e-mail"],
+        "age": ["age", "years old"],
+        "city": ["city", "town"],
+        "state": ["state", "province"],
+        "country": ["country"],
+        "category": ["category", "type"],
         "status": ["status"],
-        "title": ["title"],
-        "price": ["price"],
-        "quantity": ["quantity", "qty"],
-        "marks": ["marks", "score", "grade"],
+        "title": ["title", "role", "job title"],
+        "price": ["price", "cost", "unit price"],
+        "quantity": ["quantity", "qty", "stock", "units"],
+        "marks": ["marks", "score", "grade", "points"],
+        "sales": ["sales", "revenue", "turnover"],
+        "profit": ["profit", "earnings"],
+        "discount": ["discount"],
+        "balance": ["balance", "account balance"],
+        "date": ["date", "joining date", "birth date"],
     }
 
-    # Resolve columns by normalizing abbreviations commonly found in Excel headers.
-    def normalized_column(col):
+    header_to_label = {}
+    for col in df.columns:
+        norm = norm_header(col)
+        for label, terms in aliases.items():
+            if norm in [re.sub(r"[^a-z0-9]+", " ", x.lower()).strip() for x in terms]:
+                header_to_label[str(col)] = label
+                break
+        if str(col) not in header_to_label:
+            header_to_label[str(col)] = norm
+
+    # Create phrase patterns from dataset columns and aliases. Longest phrases win.
+    phrase_map = {}
+    for col, label in header_to_label.items():
+        phrase_map[label] = col
+        phrase_map[norm_header(col)] = col
+        if label in aliases:
+            for alias in aliases[label]:
+                phrase_map[alias] = col
+    # Handle common abbreviated headers e_f_name / e_l_name even when no alias matched.
+    for col in df.columns:
         n = re.sub(r"[^a-z0-9]+", " ", str(col).lower()).strip()
-        n = re.sub(r"^(employee|emp|staff|student|customer|product|e) ", "", n)
-        n = re.sub(r"(^| )f name$", r"\1first name", n)
-        n = re.sub(r"(^| )l name$", r"\1last name", n)
-        n = n.replace(" f ", " first ").replace(" l ", " last ")
-        return n
+        if re.fullmatch(r"(e|emp|employee)?\s*f\s*name", n):
+            phrase_map["first name"] = col
+        if re.fullmatch(r"(e|emp|employee)?\s*l\s*name", n):
+            phrase_map["last name"] = col
 
-    def find_column(label):
-        terms = aliases.get(label, [label])
-        cols = [(c, normalized_column(c)) for c in df.columns]
-        for term in terms:
-            term_norm = re.sub(r"[^a-z0-9]+", " ", term.lower()).strip()
-            exact = next((c for c, n in cols if n == term_norm), None)
-            if exact is not None:
-                return exact
-        if label == "first name":
-            return next((c for c, n in cols if re.search(r"\b(first|given)\s+name\b", n)), None)
-        if label == "last name":
-            return next((c for c, n in cols if re.search(r"\b(last|family)\s+name\b", n) or "surname" in n), None)
+    phrases = sorted(set(phrase_map), key=len, reverse=True)
+    field_alt = "|".join(re.escape(x) for x in phrases if x)
+    if not field_alt:
         return None
+    field_re = re.compile(rf"(?<![a-z0-9])(?P<field>{field_alt})(?![a-z0-9])", re.I)
 
-    # Field phrases, including common abbreviated headers/command variants.
-    field_patterns = [
-        ("first name", r"first\s*name|firstname|given\s*name"),
-        ("last name", r"last\s*name|lastname|surname|family\s*name"),
-        ("department", r"department|dept"),
-        ("salary", r"salary"),
-        ("email", r"e[\s-]?mail"),
-        ("age", r"age"),
-        ("city", r"city"),
-        ("category", r"category"),
-        ("status", r"status"),
-        ("title", r"title"),
-        ("price", r"price"),
-        ("quantity", r"quantity|qty"),
-        ("marks", r"marks|score|grade"),
-    ]
-    all_fields = "|".join(f"(?:{pattern})" for _, pattern in field_patterns)
-    # Find every field assignment. Values end at the next "and <field> to/as/=" or end.
-    assignment_re = re.compile(
-        rf"\b(?P<field>{all_fields})\s*(?:to|as|=)\s*(?P<value>.+?)"
-        rf"(?=\s+and\s+(?:{all_fields})\s*(?:to|as|=)|$)",
-        re.IGNORECASE,
-    )
-
-    found = []
-    for match in assignment_re.finditer(text):
-        raw_field = re.sub(r"\s+", " ", match.group("field").lower()).strip()
-        label = next((name for name, pattern in field_patterns if re.fullmatch(pattern, raw_field, re.I)), None)
-        value = match.group("value").strip().strip(" .,!;\"'")
-        if label and value:
-            found.append((label, value))
-
-    # Ensure every explicitly mentioned "field to value" assignment was captured.
-    if not found:
-        return None
-
-    # Reject duplicate field assignments and validate all requested columns before changing anything.
-    labels = [label for label, _ in found]
-    if len(labels) != len(set(labels)):
-        raise ValueError("The command contains repeated updates to the same field. Please specify one value per field.")
-
-    resolved = []
-    for label, value in found:
-        col = find_column(label)
+    mentions = list(field_re.finditer(text))
+    # Keep only field mentions that have a likely assignment/update context nearby.
+    parsed = []
+    for i, match in enumerate(mentions):
+        col = phrase_map.get(match.group("field").lower())
         if col is None:
-            raise ValueError(f"Could not map requested field '{label}' to a dataset column. No changes applied.")
-        resolved.append((label, col, value))
+            continue
+        next_match = mentions[i + 1] if i + 1 < len(mentions) else None
+        segment_end = next_match.start() if next_match else len(text)
+        raw_value = text[match.end():segment_end].strip(" ,;.")
+        # Remove conversational connectors and assignment verbs.
+        raw_value = re.sub(r"^(?:(?:to|as|is|be|with|at|=)\s+)+", "", raw_value, flags=re.I)
+        raw_value = re.sub(r"^(?:and|also|then|plus)\s+", "", raw_value, flags=re.I)
+        raw_value = re.sub(r"\s+(?:and|also|with|then|plus)\s*$", "", raw_value, flags=re.I).strip(" ,;.")
+        if not raw_value:
+            continue
+
+        # If the phrase before this field ends in a connector, this is likely another requested edit.
+        prefix = text[:match.start()].lower()
+        is_assignment = bool(re.search(
+            r"(?:\bto\b|\bas\b|\bis\b|\bbe\b|\bwith\b|=|,|\band\b|\balso\b|\bmake\b|\bset\b|\bchange\b|\bupdate\b)",
+            prefix[-70:]
+        ))
+        # Field/value formats like "age 42" and "department Sales" are natural-language assignments.
+        if not is_assignment and not re.search(r"\b(update|change|set|replace|make|put|edit)\b", lower) and not entity_match:
+            continue
+
+        # Strip leftover leading connector from value. Avoid swallowing "with age 42".
+        raw_value = re.sub(r"^(?:to|as|is|be|with|at|and|also|then|plus)\s+", "", raw_value, flags=re.I)
+        # Handle relative numeric changes as a value operation.
+        relative_amount = re.search(r"(-?\d+(?:\.\d+)?)\s*(%|percent|percentage)?", raw_value, re.I)
+        local_prefix = re.split(r"\b(?:and|with|also|then|plus)\b|,", prefix, flags=re.I)[-1]
+        direction_context = raw_value + " " + local_prefix[-60:]
+        direction_match = re.search(
+            r"\b(increase|raise|boost|add|higher|up|decrease|reduce|lower|cut|drop|down)\b",
+            direction_context, re.I
+        )
+        if direction_match and relative_amount and pd.api.types.is_numeric_dtype(df[col]):
+            old = pd.to_numeric(pd.Series([target.iloc[0][col]]), errors="coerce").iloc[0]
+            if pd.isna(old):
+                raise ValueError(f"Column '{col}' is not numeric for this record. No changes made.")
+            amount = float(relative_amount.group(1))
+            is_pct = bool(relative_amount.group(2))
+            delta = old * amount / 100 if is_pct else amount
+            is_increase = bool(re.search(r"\b(increase|raise|boost|add|higher|up)\b", direction_context, re.I))
+            new_value = old + delta if is_increase else old - delta
+            parsed.append((col, new_value))
+        else:
+            # Remove final phrase noise such as "please", "thanks"; retain meaningful value text.
+            raw_value = re.sub(r"\s+(?:please|thanks|thank you)$", "", raw_value, flags=re.I).strip()
+            parsed.append((col, raw_value))
+
+    # Deduplicate repeated mentions of the same field; ambiguous repeated assignments are rejected.
+    if not parsed:
+        return None
+    by_col = {}
+    for col, value in parsed:
+        if col in by_col and str(by_col[col]) != str(value):
+            raise ValueError(f"Conflicting values were requested for '{col}'. No changes made.")
+        by_col[col] = value
+
+    # Do not make edits based only on a field name with no value or if the command asks for a lookup.
+    if re.search(r"\b(show|find|get|list|which|how many|compare)\b", lower) and not re.search(r"\b(update|change|set|replace|make|put|edit)\b", lower):
+        return None
 
     out = df.copy()
     row_idx = target.index[0]
     details = []
-    for label, col, value in resolved:
+    for col, value in by_col.items():
         old = out.at[row_idx, col]
+        # Keep numeric column values numeric when user enters a number.
+        if pd.api.types.is_numeric_dtype(out[col]):
+            numeric_value = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
+            if pd.isna(numeric_value):
+                raise ValueError(f"'{value}' is not a valid numeric value for '{col}'. No changes made.")
+            value = numeric_value
         out.at[row_idx, col] = value
-        details.append({
-            "Row": row_idx,
-            "Column": str(col),
-            "Old value": str(old),
-            "New value": value,
-        })
+        details.append({"Row": row_idx, "Column": str(col), "Old value": str(old), "New value": str(value)})
 
     details_df = pd.DataFrame(details)
-    return out, len(details), details_df, f"Updated record {id_match.group(1) if id_match else row_idx}: {len(details)} field(s) changed."
+    rec_id = entity_match.group(1) if entity_match else str(row_idx)
+    return out, len(details), details_df, f"Updated record {rec_id}: {len(details)} field(s) changed."
 
 upload = st.file_uploader("Upload Excel, CSV, or workbook data", type=["xlsx", "xls", "csv"])
 if upload:
