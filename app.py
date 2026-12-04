@@ -371,6 +371,115 @@ def fast_count_command(df, command):
         return ("message", f"Dataset contains {len(df):,} records across {len(df.columns)} columns.", "Dataset count")
     return None
 
+
+def resolve_column(df, requested):
+    """Match natural-language field names to real dataset headers."""
+    requested_norm = re.sub(r"[^a-z0-9]+", " ", requested.lower()).strip()
+    aliases = {
+        "first name": ["first name", "firstname", "given name"],
+        "last name": ["last name", "lastname", "surname", "family name"],
+        "department": ["department", "dept"],
+        "salary": ["salary", "pay", "wage"],
+        "email": ["email", "e mail"],
+        "employee id": ["employee id", "emp id", "staff id", "e id", "id"],
+    }
+    terms = aliases.get(requested_norm, [requested_norm])
+    def norm_col(col):
+        n = re.sub(r"[^a-z0-9]+", " ", str(col).lower()).strip()
+        n = re.sub(r"^(employee|emp|staff|student|customer|product|e) ", "", n)
+        n = n.replace(" f ", " first ").replace(" l ", " last ")
+        return n
+    candidates = [(c, norm_col(c)) for c in df.columns]
+    for term in terms:
+        exact = next((c for c, n in candidates if n == term), None)
+        if exact is not None:
+            return exact
+    if requested_norm == "first name":
+        return next((c for c, n in candidates if "name" in n and re.search(r"(^| )f( |$)|first|given", n)), None)
+    if requested_norm == "last name":
+        return next((c for c, n in candidates if "name" in n and re.search(r"(^| )l( |$)|last|surname|family", n)), None)
+    return next((c for c, n in candidates if any(t in n for t in terms)), None)
+
+
+def fast_multi_edit_command(df, command):
+    """Safely process simple natural-language multi-field updates for one identified record."""
+    text = command.strip()
+    lower = text.lower()
+    if not re.search(r"\b(update|change|set|replace)\b", lower):
+        return None
+
+    id_match = re.search(
+        r"\b(?:employee|staff|student|customer|product|record|item)\s+(?:id\s*)?#?\s*(\d+)\b",
+        lower,
+    )
+    if not id_match:
+        id_match = re.search(r"\b(?:id|record)\s*#?\s*(\d+)\b", lower)
+    if not id_match:
+        return None
+
+    id_cols = [c for c in df.columns if re.search(r"(^|[^a-z])(id|employee.?id|staff.?id|student.?id|customer.?id|product.?id)([^a-z]|$)", str(c).lower())]
+    if not id_cols:
+        return None
+    id_cols.sort(key=lambda c: (str(c).lower() in ("id", "e_id"), len(str(c))))
+    id_col = id_cols[0]
+    numeric_ids = pd.to_numeric(df[id_col], errors="coerce")
+    target = df[numeric_ids == int(id_match.group(1))]
+    if target.empty:
+        target = df[df[id_col].astype(str).str.strip() == id_match.group(1)]
+    if len(target) != 1:
+        return None
+
+    field_aliases = [
+        ("first name", r"first\s*name"),
+        ("last name", r"last\s*name"),
+        ("department", r"department|dept"),
+        ("salary", r"salary"),
+        ("email", r"e[\s-]?mail"),
+        ("age", r"age"),
+        ("city", r"city"),
+        ("category", r"category"),
+        ("status", r"status"),
+        ("title", r"title"),
+        ("price", r"price"),
+        ("quantity", r"quantity|qty"),
+        ("marks", r"marks|score|grade"),
+    ]
+    # Find each "field to value" segment, ending before the next "and field to".
+    found = []
+    for label, field_pattern in field_aliases:
+        pattern = re.compile(
+            rf"\b(?:{field_pattern})\s+(?:to|as|=)\s*(.+?)(?=\s+and\s+(?:{'|'.join(p for _, p in field_aliases)})\s+(?:to|as|=)|$)",
+            re.IGNORECASE,
+        )
+        match = pattern.search(text)
+        if match:
+            val = match.group(1).strip().strip(" .,!;")
+            if val:
+                found.append((label, val))
+    if not found:
+        return None
+
+    out = df.copy()
+    old_values, new_values, changed_cols = [], [], []
+    row_idx = target.index[0]
+    for label, val in found:
+        col = resolve_column(out, label)
+        if col is None:
+            # If any requested field isn't represented, stop rather than silently skip it.
+            raise ValueError(f"Could not map requested field '{label}' to a column in this dataset.")
+        old = out.at[row_idx, col]
+        out.at[row_idx, col] = val
+        old_values.append(str(old))
+        new_values.append(val)
+        changed_cols.append(str(col))
+    details = pd.DataFrame({
+        "Row": [row_idx] * len(found),
+        "Column": changed_cols,
+        "Old value": old_values,
+        "New value": new_values,
+    })
+    return out, len(found), details, f"Updated employee/record {id_match.group(1)}: {len(found)} field(s) changed."
+
 upload = st.file_uploader("Upload Excel, CSV, or workbook data", type=["xlsx", "xls", "csv"])
 if upload:
     try:
@@ -390,42 +499,60 @@ if upload:
 
         command = st.text_input("Your command", placeholder="Find employee ID 1 and show first name")
         if st.button("Run command", type="primary", disabled=not command.strip()):
+            # Clear the prior command's output so the interface shows only this request.
+            st.session_state.last_result = None
+            st.session_state.pending_edit = None
+            st.session_state.edit_details = None
             try:
-                quick_result = fast_lookup_command(df, command)
-                count_result = fast_count_command(df, command) if quick_result is None else None
-                if quick_result is not None or count_result is not None:
-                    st.session_state.last_result = quick_result if quick_result is not None else count_result
-                    st.session_state.pending_edit = None
+                multi_edit = fast_multi_edit_command(df, command)
+                if multi_edit is not None:
+                    new_df, count, details, summary = multi_edit
+                    st.session_state.pending_edit = new_df
+                    st.session_state.edit_count = count
+                    st.session_state.edit_summary = summary
+                    st.session_state.edit_details = details
+                    st.session_state.last_result = None
+                    quick_result = None
+                    count_result = None
+                    handled_multi_edit = True
                 else:
-                    plan = ask_ai(command, profile)
-                    action = plan.get("action")
-                    if action == "lookup":
-                        result = apply_filters(df, plan.get("filters") or [])
-                        requested_cols = plan.get("select_columns") or []
-                        invalid_cols = [c for c in requested_cols if c not in result.columns]
-                        if invalid_cols:
-                            raise ValueError(f"AI selected unknown columns: {invalid_cols}")
-                        if requested_cols:
-                            result = result[requested_cols]
-                        limit = plan.get("limit")
-                        if isinstance(limit, int) and 0 < limit <= 500:
-                            result = result.head(limit)
-                        st.session_state.last_result = ("lookup", result, plan.get("summary", "Matching records"))
-                    elif action == "analysis":
-                        result = run_analysis(df, plan)
-                        st.session_state.last_result = ("analysis", result, plan.get("summary", "Analysis result"))
-                    elif action == "chart":
-                        chart_data = apply_filters(df, plan.get("filters") or [])
-                        st.session_state.last_result = ("chart", (plan, chart_data), plan.get("summary", "Chart"))
-                    elif action == "edit":
-                        new_df, count, details = execute_edit(df, plan)
-                        st.session_state.pending_edit = new_df
-                        st.session_state.edit_count = count
-                        st.session_state.edit_summary = plan.get("summary", "Update prepared")
-                        st.session_state.edit_details = details
-                        st.session_state.last_result = None
+                    handled_multi_edit = False
+                    quick_result = fast_lookup_command(df, command)
+                if not handled_multi_edit:
+                    count_result = fast_count_command(df, command) if quick_result is None else None
+                    if quick_result is not None or count_result is not None:
+                        st.session_state.last_result = quick_result if quick_result is not None else count_result
+                        st.session_state.pending_edit = None
                     else:
-                        st.session_state.last_result = ("message", plan.get("summary", "I couldn't safely interpret that request. Please rephrase it."), "Response")
+                        plan = ask_ai(command, profile)
+                        action = plan.get("action")
+                        if action == "lookup":
+                            result = apply_filters(df, plan.get("filters") or [])
+                            requested_cols = plan.get("select_columns") or []
+                            invalid_cols = [c for c in requested_cols if c not in result.columns]
+                            if invalid_cols:
+                                raise ValueError(f"AI selected unknown columns: {invalid_cols}")
+                            if requested_cols:
+                                result = result[requested_cols]
+                            limit = plan.get("limit")
+                            if isinstance(limit, int) and 0 < limit <= 500:
+                                result = result.head(limit)
+                            st.session_state.last_result = ("lookup", result, plan.get("summary", "Matching records"))
+                        elif action == "analysis":
+                            result = run_analysis(df, plan)
+                            st.session_state.last_result = ("analysis", result, plan.get("summary", "Analysis result"))
+                        elif action == "chart":
+                            chart_data = apply_filters(df, plan.get("filters") or [])
+                            st.session_state.last_result = ("chart", (plan, chart_data), plan.get("summary", "Chart"))
+                        elif action == "edit":
+                            new_df, count, details = execute_edit(df, plan)
+                            st.session_state.pending_edit = new_df
+                            st.session_state.edit_count = count
+                            st.session_state.edit_summary = plan.get("summary", "Update prepared")
+                            st.session_state.edit_details = details
+                            st.session_state.last_result = None
+                        else:
+                            st.session_state.last_result = ("message", plan.get("summary", "I couldn't safely interpret that request. Please rephrase it."), "Response")
             except Exception as exc:
                 st.error(f"Couldn't complete command: {exc}")
 
