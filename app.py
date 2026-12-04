@@ -94,3 +94,358 @@ USER COMMAND: {command}
             "Content-Type": "application/json",
         },
         json={"prompt": instructions, "temperature": 0, "max_tokens": 1400},
+        timeout=TIMEOUT,
+    )
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"Cloudflare API error HTTP {response.status_code}. "
+            "Check credentials, model permissions, or quota."
+        )
+    body = response.json()
+    result = body.get("result") or {}
+    raw = result.get("response") or result.get("text")
+    if not raw and result.get("choices"):
+        raw = result["choices"][0].get("message", {}).get("content")
+    if not raw:
+        raise RuntimeError("AI provider returned an empty response. Check model/API response.")
+    raw = str(raw).strip()
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start < 0 or end < start:
+        raise RuntimeError("AI response did not contain a complete JSON object. Please retry.")
+    decoder = json.JSONDecoder()
+    plan = None
+    parse_error = None
+    # Try every opening brace; models sometimes prepend explanations or emit partial JSON.
+    for pos in (m.start() for m in re.finditer(r"\{", raw)):
+        try:
+            candidate_plan, _ = decoder.raw_decode(raw[pos:])
+            if isinstance(candidate_plan, dict):
+                plan = candidate_plan
+                break
+        except json.JSONDecodeError as exc:
+            parse_error = exc
+    if plan is None:
+        preview = raw[:240].replace("\\n", " ")
+        detail = parse_error.msg if parse_error else "no JSON object found"
+        raise RuntimeError(f"AI response could not be parsed ({detail}). Response preview: {preview}")
+    if not isinstance(plan, dict):
+        raise RuntimeError("AI response was not a JSON object.")
+    if plan.get("action") not in {"lookup", "edit", "analysis", "chart", "unsupported"}:
+        raise RuntimeError("AI returned an unknown action. Please rephrase the command.")
+    plan.setdefault("filters", [])
+    plan.setdefault("select_columns", [])
+    plan.setdefault("operation", "none")
+    plan.setdefault("summary", "Completed request")
+    return plan
+
+
+def apply_filters(df, filters):
+    result = df.copy()
+    for item in filters or []:
+        col = item.get("column")
+        op = item.get("operator", "equals")
+        val = item.get("value")
+        if col not in result.columns:
+            raise ValueError(f"AI selected an unknown filter column: {col}")
+        if val is None:
+            raise ValueError(f"Filter value is missing for column: {col}")
+        s = result[col]
+        if op == "equals":
+            mask = s.astype(str).str.strip().str.casefold() == str(val).strip().casefold()
+        elif op == "not_equals":
+            mask = s.astype(str).str.strip().str.casefold() != str(val).strip().casefold()
+        elif op == "contains":
+            mask = s.astype(str).str.contains(str(val), case=False, na=False, regex=False)
+        elif op == "greater_than":
+            mask = pd.to_numeric(s, errors="coerce") > float(val)
+        elif op == "less_than":
+            mask = pd.to_numeric(s, errors="coerce") < float(val)
+        else:
+            raise ValueError(f"Unsupported filter operator: {op}")
+        result = result[mask]
+    return result
+
+
+def execute_edit(df, plan):
+    out = df.copy()
+    filters = plan.get("filters") or []
+    target = apply_filters(out, filters)
+    op = plan.get("operation")
+    col = plan.get("column")
+    value = plan.get("value")
+    if op in ("set_value", "increase_percent", "decrease_percent", "fill_missing") and col not in out.columns:
+        raise ValueError(f"Column not found: {col}")
+
+    # For targeted edits, require at least one match and avoid accidental whole-sheet edits.
+    if op in ("set_value", "increase_percent", "decrease_percent", "fill_missing") and filters and target.empty:
+        raise ValueError("No rows matched your update condition. Nothing changed.")
+    if op in ("set_value", "increase_percent", "decrease_percent") and not filters:
+        if len(out) > 1:
+            raise ValueError("No row filter was provided. To avoid changing every row by mistake, specify which record(s) to update.")
+        target = out
+
+    changed_count = 0
+    before_after = None
+
+    if op == "set_value":
+        idx = target.index
+        before_after = pd.DataFrame({"Row": idx, "Column": col, "Old value": out.loc[idx, col].astype(str), "New value": value})
+        out.loc[idx, col] = value
+        changed_count = len(idx)
+    elif op in ("increase_percent", "decrease_percent"):
+        idx = target.index
+        old = pd.to_numeric(out.loc[idx, col], errors="coerce")
+        pct = float(plan.get("percent") or 0) / 100
+        factor = 1 + pct if op == "increase_percent" else 1 - pct
+        new = old * factor
+        before_after = pd.DataFrame({"Row": idx, "Column": col, "Old value": old, "New value": new})
+        out.loc[idx, col] = new
+        changed_count = int(old.notna().sum())
+    elif op == "fill_missing":
+        idx = target.index
+        missing_idx = idx[out.loc[idx, col].isna()]
+        before_after = pd.DataFrame({"Row": missing_idx, "Column": col, "Old value": "<missing>", "New value": value})
+        out.loc[missing_idx, col] = value
+        changed_count = len(missing_idx)
+    elif op == "sort":
+        sort_col = plan.get("sort_column") or col
+        if sort_col not in out.columns:
+            raise ValueError(f"Sort column not found: {sort_col}")
+        out = out.sort_values(sort_col, ascending=bool(plan.get("sort_ascending", True)))
+        changed_count = len(out)
+    elif op == "remove_duplicates":
+        old_len = len(out)
+        out = out.drop_duplicates()
+        changed_count = old_len - len(out)
+    elif op == "rename_column":
+        new_name = plan.get("new_column")
+        if col not in out.columns or not new_name:
+            raise ValueError("Provide an existing column and a new column name.")
+        if new_name in out.columns:
+            raise ValueError(f"Column already exists: {new_name}")
+        out = out.rename(columns={col: str(new_name)})
+        changed_count = len(out)
+    elif op == "drop_column":
+        if col not in out.columns:
+            raise ValueError(f"Column not found: {col}")
+        out = out.drop(columns=[col])
+        changed_count = len(out)
+    elif op == "add_column_formula":
+        name = plan.get("new_column")
+        cols = plan.get("formula_columns") or []
+        if not name or len(cols) < 2 or any(c not in out.columns for c in cols[:2]):
+            raise ValueError("Formula needs a new column name and two existing source columns.")
+        a, b = [pd.to_numeric(out[c], errors="coerce") for c in cols[:2]]
+        formula = plan.get("formula")
+        if formula in ("sum", "profit"): out[name] = a - b if formula == "profit" else a + b
+        elif formula == "difference": out[name] = a - b
+        elif formula == "product": out[name] = a * b
+        elif formula == "ratio": out[name] = a / b.replace(0, pd.NA)
+        elif formula == "margin_percent": out[name] = (a - b) / a.replace(0, pd.NA) * 100
+        else: raise ValueError("Unsupported formula.")
+        changed_count = len(out)
+    else:
+        raise ValueError(f"Unsupported edit operation: {op}")
+    return out, changed_count, before_after
+
+
+def make_download(df, filename):
+    buffer = io.BytesIO()
+    if filename.lower().endswith(".csv"):
+        df.to_csv(buffer, index=False)
+        return buffer.getvalue(), "text/csv", "updated_data.csv"
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="Data")
+    return buffer.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "updated_data.xlsx"
+
+
+def run_analysis(df, plan):
+    filtered = apply_filters(df, plan.get("filters") or [])
+    group = plan.get("group_by")
+    agg_col = plan.get("aggregate_column")
+    agg = plan.get("aggregate")
+    if group in filtered.columns and agg_col in filtered.columns and agg in ("sum", "mean", "count", "min", "max"):
+        numeric = pd.to_numeric(filtered[agg_col], errors="coerce") if agg != "count" else filtered[agg_col]
+        work = filtered.assign(**{agg_col: numeric})
+        return work.groupby(group, dropna=False)[agg_col].agg(agg).reset_index()
+    if plan.get("select_columns"):
+        cols = [c for c in plan["select_columns"] if c in filtered.columns]
+        if cols:
+            filtered = filtered[cols]
+    limit = plan.get("limit")
+    if isinstance(limit, int) and 0 < limit < 1000:
+        filtered = filtered.head(limit)
+    return filtered
+
+
+def chart_result(df, plan):
+    x, y = plan.get("chart_x"), plan.get("chart_y")
+    if x not in df.columns or y not in df.columns:
+        raise ValueError("AI selected chart columns that are not in the dataset.")
+    data = df[[x, y]].copy()
+    data[y] = pd.to_numeric(data[y], errors="coerce")
+    data = data.dropna()
+    if data.empty:
+        raise ValueError("No valid numeric data for this chart.")
+    chart_type = plan.get("chart_type")
+    if chart_type == "scatter":
+        st.scatter_chart(data, x=x, y=y)
+    elif chart_type == "line":
+        st.line_chart(data.set_index(x)[y])
+    else:
+        st.bar_chart(data.set_index(x)[y])
+
+
+
+def fast_lookup_command(df, command):
+    """Handle simple record lookup commands locally; don't depend on an LLM JSON response."""
+    text = command.strip().lower()
+    match = re.search(
+        r"\b(?:show|find|get|display|lookup)\\s+(?:(?:employee|staff|student|customer|product|record|item)\\s+)?(?:id\\s*)?#?\\s*(\\d+)\\b",
+        text,
+    )
+    if not match:
+        return None
+
+    requested_id = match.group(1)
+    # Prefer a column clearly representing a record identifier.
+    id_candidates = [
+        c for c in df.columns
+        if re.search(r"(^|[^a-z])(id|employee.?id|staff.?id|student.?id|customer.?id|product.?id|record.?id|code|number)([^a-z]|$)", str(c).lower())
+    ]
+    if not id_candidates:
+        return None
+
+    # Use the strongest ID-like match, preferring a specific entity ID over generic "id".
+    id_candidates.sort(key=lambda c: (("id" not in str(c).lower()) or str(c).lower() == "id", len(str(c))))
+    id_col = id_candidates[0]
+    series = df[id_col]
+    numeric = pd.to_numeric(series, errors="coerce")
+    matches = df[numeric == int(requested_id)]
+
+    # If numeric matching doesn't work (IDs such as "E001"), compare normalized text.
+    if matches.empty:
+        matches = df[series.astype(str).str.strip().str.casefold() == requested_id.casefold()]
+
+    # If user requested a particular field, return only that column when confidently found.
+    requested_field = None
+    field_terms = re.findall(r"\b(first name|last name|name|salary|department|dept|email|age|title|price|quantity|grade|marks|city|category|status)\\b", text)
+    if field_terms:
+        term = field_terms[-1].replace(" ", "_")
+        aliases = {
+            "first_name": ["first name", "firstname", "given name"],
+            "last_name": ["last name", "lastname", "surname", "family name"],
+            "department": ["department", "dept"],
+            "name": ["name"],
+            "salary": ["salary", "pay", "wage"],
+            "email": ["email", "e-mail"],
+            "price": ["price", "unit price", "selling price"],
+            "quantity": ["quantity", "qty", "stock"],
+            "marks": ["marks", "score", "grade"],
+        }
+        terms = aliases.get(term, [term.replace("_", " ")])
+        col_match = next((c for c in df.columns if any(t in str(c).lower().replace("_", " ") for t in terms)), None)
+        if col_match is not None:
+            requested_field = col_match
+
+    if requested_field:
+        matches = matches[[requested_field]]
+    return ("lookup", matches, f"Found {len(matches):,} matching record(s) for {id_col} {requested_id}.")
+
+upload = st.file_uploader("Upload Excel, CSV, or workbook data", type=["xlsx", "xls", "csv"])
+if upload:
+    try:
+        signature = f"{upload.name}:{upload.size}"
+        if st.session_state.get("file_signature") != signature:
+            df_loaded = read_upload(upload)
+            st.session_state.dataset = df_loaded
+            st.session_state.file_signature = signature
+            st.session_state.file_name = upload.name
+            st.session_state.profile = profile_data(df_loaded)
+            st.session_state.pending_edit = None
+            st.session_state.last_result = None
+
+        df = st.session_state.dataset
+        profile = st.session_state.profile
+        st.caption(f"Data ready: {len(df):,} rows × {len(df.columns)} columns. Column types, missing values, and sample rows profiled automatically.")
+
+        command = st.text_input("Your command", placeholder="Find employee ID 1 and show first name")
+        if st.button("Run command", type="primary", disabled=not command.strip()):
+            try:
+                quick_result = fast_lookup_command(df, command)
+                if quick_result is not None:
+                    st.session_state.last_result = quick_result
+                    st.session_state.pending_edit = None
+                else:
+                    plan = ask_ai(command, profile)
+                    action = plan.get("action")
+                    if action == "lookup":
+                        result = apply_filters(df, plan.get("filters") or [])
+                        requested_cols = plan.get("select_columns") or []
+                        invalid_cols = [c for c in requested_cols if c not in result.columns]
+                        if invalid_cols:
+                            raise ValueError(f"AI selected unknown columns: {invalid_cols}")
+                        if requested_cols:
+                            result = result[requested_cols]
+                        limit = plan.get("limit")
+                        if isinstance(limit, int) and 0 < limit <= 500:
+                            result = result.head(limit)
+                        st.session_state.last_result = ("lookup", result, plan.get("summary", "Matching records"))
+                    elif action == "analysis":
+                        result = run_analysis(df, plan)
+                        st.session_state.last_result = ("analysis", result, plan.get("summary", "Analysis result"))
+                    elif action == "chart":
+                        chart_data = apply_filters(df, plan.get("filters") or [])
+                        st.session_state.last_result = ("chart", (plan, chart_data), plan.get("summary", "Chart"))
+                    elif action == "edit":
+                        new_df, count, details = execute_edit(df, plan)
+                        st.session_state.pending_edit = new_df
+                        st.session_state.edit_count = count
+                        st.session_state.edit_summary = plan.get("summary", "Update prepared")
+                        st.session_state.edit_details = details
+                        st.session_state.last_result = None
+                    else:
+                        st.session_state.last_result = ("message", plan.get("summary", "I couldn't safely interpret that request. Please rephrase it."), "Response")
+            except Exception as exc:
+                st.error(f"Couldn't complete command: {exc}")
+
+        result_state = st.session_state.get("last_result")
+        if result_state:
+            kind, result, summary = result_state
+            st.write(summary)
+            if kind in ("lookup", "analysis"):
+                st.caption(f"Result: {len(result):,} rows")
+                st.dataframe(result.head(200), use_container_width=True)
+            elif kind == "chart":
+                try:
+                    chart_plan, chart_data = result
+                    chart_result(chart_data, chart_plan)
+                except Exception as exc:
+                    st.warning(str(exc))
+            else:
+                st.write(result)
+
+        pending = st.session_state.get("pending_edit")
+        if pending is not None:
+            st.success(f"{st.session_state.edit_summary} · Records affected: {st.session_state.edit_count:,}")
+            details = st.session_state.get("edit_details")
+            if details is not None and not details.empty:
+                st.dataframe(details.head(100), use_container_width=True)
+            st.dataframe(pending.head(100), use_container_width=True)
+            if st.button("Apply update", type="primary"):
+                st.session_state.dataset = pending.copy()
+                st.session_state.pending_edit = None
+                st.session_state.last_result = ("message", "Update applied to the current session.", "Done")
+                st.rerun()
+
+        data, mime, filename = make_download(st.session_state.dataset, st.session_state.file_name)
+        st.download_button("Download current dataset", data=data, file_name=filename, mime=mime)
+    except Exception as exc:
+        st.error(f"File processing failed: {exc}")
+else:
+    st.caption("Upload a file to begin. Data profiling runs automatically.")
+
+with st.expander("Examples"):
+    st.caption("How many records are there? · Show employee ID 1 first name · Find products in category Electronics · Summarize sales by region · Increase salary by 5% for department IT")
