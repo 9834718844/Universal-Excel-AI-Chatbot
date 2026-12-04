@@ -12,8 +12,8 @@ st.title("📊 Universal Excel AI Chatbot")
 st.caption("Upload Excel/CSV → AI analyzes the dataset → ask for updates, insights, or charts → preview and download.")
 
 # Cloudflare Workers AI settings. Add secrets in Streamlit Cloud or .streamlit/secrets.toml.
-CLOUDFLARE_ACCOUNT_ID = st.secrets.get("CLOUDFLARE_ACCOUNT_ID", "")
-CLOUDFLARE_API_TOKEN = st.secrets.get("CLOUDFLARE_API_TOKEN", "")
+CLOUDFLARE_ACCOUNT_ID = st.secrets.get("CLOUDFLARE_ACCOUNT_ID", "e9d9844c0dd2386cdf699ba0e28cf831")
+CLOUDFLARE_API_TOKEN = st.secrets.get("CLOUDFLARE_API_TOKEN", "cfut_imezLyrP3vVLxR5m703JWaL5bfTEE85zqa12bvgD3becc87d")
 CLOUDFLARE_MODEL = st.secrets.get(
     "CLOUDFLARE_MODEL", "@cf/meta/llama-3.1-8b-instruct"
 )
