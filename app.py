@@ -67,18 +67,22 @@ Use this exact JSON shape (fill values; use null or [] when not applicable):
   "aggregate": null,
   "chart_type": null,
   "chart_x": null,
-  "chart_y": null
+  "chart_y": null,
+  "steps": []
 }
+For a request containing multiple operations, use "steps" as an ordered list. Each step is an object with:
+"operation", "column", "value", "percent", "filters", "summary".
+Each step must identify its own target rows and field. If one step is a lookup/analysis, use action "analysis" and do not mix data edits into it.
 Allowed action: lookup|edit|analysis|chart|unsupported
 Allowed filters: array of {column, operator, value}, operator equals|contains|greater_than|less_than|greater_equal|less_equal|not_equals|starts_with|ends_with|is_empty|not_empty
-Allowed operation: set_value|increase_percent|decrease_percent|sort|remove_duplicates|fill_missing|add_column_formula|rename_column|drop_column|none
+Allowed operation: set_value|increase_percent|decrease_percent|increase_amount|decrease_amount|multiply|divide|sort|remove_duplicates|fill_missing|add_column_formula|rename_column|drop_column|none
 Allowed formula: sum|difference|product|ratio|profit|margin_percent
 Allowed aggregate: sum|mean|count|min|max
 Allowed chart: bar|line|scatter|histogram
 Natural-language understanding:
 - Interpret the complete sentence, simple everyday wording, synonyms, spelling variations, and conversational phrasing. Do not require technical terms or fixed prompt templates.
 - Analyze the entire user command word by word and clause by clause before choosing an action. Preserve every requested condition, field, calculation, and change; do not silently ignore later clauses.
-- A single command may contain several independent operations or several field updates. Plan for ALL requested steps in their original meaning and order. If the current plan schema cannot safely represent all steps, choose unsupported and explain briefly rather than execute only the first.
+- A single command may contain several independent operations or several field updates. Plan for ALL requested steps in their original meaning and order. Use the "steps" array for multiple edits; each step must include its own exact column, value/amount, and row filter. Never execute only the first clause.
 - For multi-field edits, extract every field/value pair, including phrases connected by "and", "also", "with", commas, or simple wording such as "name Rohan, age 42". Validate all targets and values before applying any changes; apply all or none.
 - Understand commands phrased as goals, not formal instructions: "salary 10% higher", "make employee 1 age 42", "employee 1 should be Rohan", "put Sales for department", "take 500 off price", and similar everyday expressions.
 - Distinguish SET from INCREASE/DECREASE: "salary to 50000" sets a value; "salary by 5000" or "salary 10% higher" changes the current value; "salary 5000 less" decreases it. Never treat an increment as a replacement value.
@@ -199,20 +203,124 @@ def apply_filters(df, filters):
     return result
 
 
+def auto_resolve_edit_target(df, plan, command):
+    """Infer a missing record filter only when the user ID maps uniquely to one real row."""
+    if plan.get("action") != "edit" or plan.get("filters"):
+        return plan
+    if plan.get("operation") not in {"set_value", "increase_percent", "decrease_percent", "increase_amount", "decrease_amount", "multiply", "divide", "fill_missing"}:
+        return plan
+
+    text = command.casefold()
+    # Generic noun + identifier, supporting product/employee/order/part/etc.
+    match = re.search(
+        r"\b(?:update|change|set|edit|modify|increase|decrease|raise|lower|make)\s+([a-z][a-z0-9_-]{1,25})\s+(?:(?:id|number|no\.?|code)\s*)?#?\s*([a-z0-9][a-z0-9_-]*)\b",
+        text,
+    )
+    if not match:
+        match = re.search(
+            r"\b([a-z][a-z0-9_-]{1,25})\s+(?:(?:id|number|no\.?|code)\s*)?#?\s*([a-z0-9][a-z0-9_-]*)\b",
+            text,
+        )
+    if not match:
+        return plan
+    entity = re.sub(
+        r"\b(update|change|set|edit|modify|increase|decrease|raise|lower|make|the|a|an|to)\b",
+        " ", match.group(1)
+    )
+    entity = re.sub(r"[^a-z0-9]+", " ", entity).strip()
+    requested_id = match.group(2).strip()
+
+    id_columns = [
+        c for c in df.columns
+        if re.search(r"(?:^|[_\s-])(id|code|number|no)(?:$|[_\s-])", str(c).casefold())
+        or str(c).casefold().endswith(("id", "_code", "code_no", "number"))
+    ]
+    if not id_columns:
+        return plan
+
+    entity_words = [w for w in entity.split() if len(w) > 2]
+    scored = []
+    for col in id_columns:
+        normalized = re.sub(r"[^a-z0-9]+", " ", str(col).casefold()).strip()
+        score = sum(word in normalized for word in entity_words)
+        if normalized in {"id", "code", "number"}:
+            score += 0.1
+        scored.append((score, col))
+    best_score = max(score for score, _ in scored)
+    best = [col for score, col in scored if score == best_score]
+    if len(best) != 1:
+        if len(id_columns) == 1:
+            best = id_columns
+        else:
+            return plan
+    id_col = best[0]
+
+    normalized_values = df[id_col].astype(str).str.strip().str.casefold()
+    matches = df[normalized_values == requested_id.casefold()]
+    if matches.empty:
+        numeric_id = pd.to_numeric(pd.Series([requested_id]), errors="coerce").iloc[0]
+        if pd.notna(numeric_id):
+            matches = df[pd.to_numeric(df[id_col], errors="coerce") == numeric_id]
+    if len(matches) != 1:
+        return plan
+
+    fixed = dict(plan)
+    fixed["filters"] = [{"column": str(id_col), "operator": "equals", "value": matches.iloc[0][id_col]}]
+    return fixed
+
+
+def validate_plan_columns(df, plan):
+    """Check AI-selected columns against the actual workbook before running."""
+    actual = set(df.columns)
+    for item in plan.get("filters") or []:
+        if not isinstance(item, dict) or item.get("column") not in actual:
+            raise ValueError("A planned filter does not match an actual column.")
+    for key in ("column", "sort_column", "group_by", "aggregate_column", "chart_x", "chart_y"):
+        col = plan.get(key)
+        if col is not None and col not in actual:
+            raise ValueError(f"Planned {key.replace('_', ' ')} is not an actual dataset column.")
+    for key in ("select_columns", "formula_columns"):
+        cols = plan.get(key) or []
+        if any(col not in actual for col in cols):
+            raise ValueError(f"Planned {key.replace('_', ' ')} contains an unknown dataset column.")
+    for step in plan.get("steps") or []:
+        validate_plan_columns(df, step)
+    return plan
+
+
 def execute_edit(df, plan):
+    # Execute every planned edit step against a working copy. If any step fails,
+    # the original dataset remains unchanged; the caller receives no partial edit.
+    steps = plan.get("steps")
+    if isinstance(steps, list) and steps:
+        working = df.copy()
+        total_changed = 0
+        logs = []
+        for step in steps:
+            if not isinstance(step, dict):
+                raise ValueError("The AI plan contained an invalid operation step.")
+            step_plan = dict(plan)
+            step_plan.update(step)
+            step_plan.pop("steps", None)
+            working, changed, detail = execute_edit(working, step_plan)
+            total_changed += changed
+            if detail is not None and not detail.empty:
+                logs.append(detail)
+        combined = pd.concat(logs, ignore_index=True) if logs else pd.DataFrame()
+        return working, total_changed, combined
     out = df.copy()
     filters = plan.get("filters") or []
     target = apply_filters(out, filters)
     op = plan.get("operation")
     col = plan.get("column")
     value = plan.get("value")
-    if op in ("set_value", "increase_percent", "decrease_percent", "fill_missing") and col not in out.columns:
+    if op in ("set_value", "increase_percent", "decrease_percent", "increase_amount", "decrease_amount", "multiply", "divide", "fill_missing") and col not in out.columns:
         raise ValueError(f"Column not found: {col}")
 
     # For targeted edits, require at least one match and avoid accidental whole-sheet edits.
-    if op in ("set_value", "increase_percent", "decrease_percent", "fill_missing") and filters and target.empty:
+    if op in ("set_value", "increase_percent", "decrease_percent", "increase_amount", "decrease_amount", "multiply", "divide", "fill_missing") and filters and target.empty:
         raise ValueError("No rows matched your update condition. Nothing changed.")
-    if op in ("set_value", "increase_percent", "decrease_percent") and not filters:
+    if op in ("set_value", "increase_percent", "decrease_percent", "increase_amount", "decrease_amount", "multiply", "divide") and not filters:
         if len(out) > 1:
             raise ValueError("No row filter was provided. To avoid changing every row by mistake, specify which record(s) to update.")
         target = out
@@ -225,12 +333,25 @@ def execute_edit(df, plan):
         before_after = pd.DataFrame({"Row": idx, "Column": col, "Old value": out.loc[idx, col].astype(str), "New value": value})
         out.loc[idx, col] = value
         changed_count = len(idx)
-    elif op in ("increase_percent", "decrease_percent"):
+    elif op in ("increase_percent", "decrease_percent", "increase_amount", "decrease_amount", "multiply", "divide"):
         idx = target.index
         old = pd.to_numeric(out.loc[idx, col], errors="coerce")
-        pct = float(plan.get("percent") or 0) / 100
-        factor = 1 + pct if op == "increase_percent" else 1 - pct
-        new = old * factor
+        amount = float(plan.get("value") if op in ("increase_amount", "decrease_amount", "multiply", "divide") else plan.get("percent") or 0)
+        if op in ("increase_percent", "decrease_percent"):
+            factor = 1 + amount / 100 if op == "increase_percent" else 1 - amount / 100
+            new = old * factor
+        elif op == "increase_amount":
+            new = old + amount
+        elif op == "decrease_amount":
+            new = old - amount
+        elif op == "multiply":
+            new = old * amount
+        else:
+            if amount == 0:
+                raise ValueError("Division by zero was blocked. No changes were made.")
+            new = old / amount
+        if old.isna().any():
+            raise ValueError("The target column contains nonnumeric/missing values. No partial update was applied.")
         before_after = pd.DataFrame({"Row": idx, "Column": col, "Old value": old, "New value": new})
         out.loc[idx, col] = new
         changed_count = int(old.notna().sum())
@@ -795,7 +916,37 @@ if upload:
                         st.session_state.last_result = quick_result if quick_result is not None else count_result
                         st.session_state.pending_edit = None
                     else:
-                        plan = ask_ai(command, profile)
+                        try:
+                            plan = ask_ai(command, profile)
+                        except Exception as first_ai_error:
+                            # Retry once with a repair-focused instruction if the initial model
+                            # response was malformed/incomplete. Technical details stay backend-side.
+                            retry_prompt = (
+                                "Re-read the complete original command and dataset profile. "
+                                "Return one complete valid JSON plan only; do not output code or prose. "
+                                f"Original user request: {command}. "
+                                f"Previous response problem: {type(first_ai_error).__name__}"
+                            )
+                            plan = ask_ai(retry_prompt, profile)
+                        # Second-pass backend recovery: if the first AI plan is incomplete,
+                        # ask the model to re-analyze the original full request and data.
+                        try:
+                            if plan.get("action") == "edit":
+                                plan = auto_resolve_edit_target(df, plan, command)
+                                validate_plan_columns(df, plan)
+                        except Exception as first_plan_error:
+                            repair_command = (
+                                "Re-analyze the ENTIRE original user request and dataset. "
+                                "Fix the prior plan error and return a complete valid JSON plan. "
+                                "Do not omit any requested clauses or operations.\n"
+                                f"Original request: {command}\n"
+                                f"Previous plan: {json.dumps(plan, default=str)}\n"
+                                f"Validation problem: {str(first_plan_error)}"
+                            )
+                            plan = ask_ai(repair_command, profile)
+                            if plan.get("action") == "edit":
+                                plan = auto_resolve_edit_target(df, plan, command)
+                                validate_plan_columns(df, plan)
                         action = plan.get("action")
                         if action == "lookup":
                             result = apply_filters(df, plan.get("filters") or [])
@@ -816,7 +967,27 @@ if upload:
                             chart_data = apply_filters(df, plan.get("filters") or [])
                             st.session_state.last_result = ("chart", (plan, chart_data), plan.get("summary", "Chart"))
                         elif action == "edit":
-                            new_df, count, details = execute_edit(df, plan)
+                            plan = auto_resolve_edit_target(df, plan, command)
+                            validate_plan_columns(df, plan)
+                            try:
+                                new_df, count, details = execute_edit(df, plan)
+                            except Exception as first_execution_error:
+                                repair_prompt = (
+                                    "Repair the full edit plan after backend validation failed. "
+                                    "Analyze every clause of the original command, map only real columns, "
+                                    "include all requested edits in ordered steps, and return valid JSON. "
+                                    "Do not invent records or values.\n"
+                                    f"Original command: {command}\n"
+                                    f"Previous plan: {json.dumps(plan, default=str)}\n"
+                                    f"Backend issue: {type(first_execution_error).__name__}"
+                                )
+                                repaired_plan = ask_ai(repair_prompt, profile)
+                                if repaired_plan.get("action") != "edit":
+                                    raise ValueError("Repair did not return a valid edit plan.")
+                                repaired_plan = auto_resolve_edit_target(df, repaired_plan, command)
+                                validate_plan_columns(df, repaired_plan)
+                                new_df, count, details = execute_edit(df, repaired_plan)
+                                plan = repaired_plan
                             st.session_state.pending_edit = new_df
                             st.session_state.edit_count = count
                             st.session_state.edit_summary = plan.get("summary", "Update prepared")
@@ -825,8 +996,9 @@ if upload:
                         else:
                             st.session_state.last_result = ("message", plan.get("summary", "I couldn't safely interpret that request. Please rephrase it."), "Response")
             except Exception as exc:
-                # Neutral, concise user-facing feedback; avoid a long red traceback-style message.
-                st.info(f"Couldn't safely complete this request: {str(exc)[:220]}. Please rephrase or check the relevant columns.")
+                # Log the technical detail server-side for debugging; keep the interface concise.
+                print(f"[Universal Excel AI backend validation/recovery] {type(exc).__name__}: {exc}")
+                st.info("I couldn't verify every requested change against the uploaded data, so nothing was applied. Try a clearer record/field reference or check the result after re-uploading.")
 
         result_state = st.session_state.get("last_result")
         if result_state:
