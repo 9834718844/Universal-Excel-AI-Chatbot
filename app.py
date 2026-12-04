@@ -89,8 +89,8 @@ USER COMMAND: {command}
     url = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT}/ai/run/{MODEL}"
     response = requests.post(
         url,
-        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {TOKEN}",
+            "Content-Type": "application/json",
+        },
         json={"prompt": instructions, "temperature": 0, "max_tokens": 1400},
-        timeout=TIMEOUT,
-    )
-    if response.status_code != 200:
