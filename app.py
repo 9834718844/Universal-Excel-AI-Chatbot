@@ -45,7 +45,7 @@ def ask_ai(command, profile):
 You are a careful universal spreadsheet analyst. Dataset profile:
 {json.dumps(profile, default=str)}
 
-Return exactly ONE valid JSON object and no markdown, prose, or duplicate objects.
+You are NOT a Python code generator. Never return Python code, functions, explanations, or markdown. Return exactly ONE valid JSON object and no text before or after it. If unsure, action must be "unsupported".
 Use this exact JSON shape (fill values; use null or [] when not applicable):
 {{
   "action": "lookup",
@@ -303,7 +303,7 @@ def fast_lookup_command(df, command):
     """Handle simple record lookup commands locally; don't depend on an LLM JSON response."""
     text = command.strip().lower()
     match = re.search(
-        r"\b(?:show|find|get|display|lookup)\\s+(?:(?:employee|staff|student|customer|product|record|item)\\s+)?(?:id\\s*)?#?\\s*(\\d+)\\b",
+        r"\b(?:show|find|get|display|lookup)\s+(?:(?:employee|staff|student|customer|product|record|item)\s+)?(?:id\s*)?#?\s*(\d+)\b",
         text,
     )
     if not match:
@@ -331,7 +331,7 @@ def fast_lookup_command(df, command):
 
     # If user requested a particular field, return only that column when confidently found.
     requested_field = None
-    field_terms = re.findall(r"\b(first name|last name|name|salary|department|dept|email|age|title|price|quantity|grade|marks|city|category|status)\\b", text)
+    field_terms = re.findall(r"\b(first name|last name|name|salary|department|dept|email|age|title|price|quantity|grade|marks|city|category|status)\b", text)
     if field_terms:
         term = field_terms[-1].replace(" ", "_")
         aliases = {
@@ -346,13 +346,30 @@ def fast_lookup_command(df, command):
             "marks": ["marks", "score", "grade"],
         }
         terms = aliases.get(term, [term.replace("_", " ")])
-        col_match = next((c for c in df.columns if any(t in str(c).lower().replace("_", " ") for t in terms)), None)
+        def normalized_column(col):
+            name = re.sub(r"[^a-z0-9]+", " ", str(col).lower()).strip()
+            name = re.sub(r"^(e|emp|employee|staff|student|customer|product) ", "", name)
+            name = name.replace(" f ", " first ").replace(" l ", " last ")
+            return name
+        normalized = {c: normalized_column(c) for c in df.columns}
+        col_match = next((c for c, n in normalized.items() if any(t in n for t in terms)), None)
+        if term == "first_name" and col_match is None:
+            col_match = next((c for c, n in normalized.items() if "name" in n and re.search(r"(^| )f( |$)|first|given", n)), None)
+        if term == "last_name" and col_match is None:
+            col_match = next((c for c, n in normalized.items() if "name" in n and re.search(r"(^| )l( |$)|last|surname|family", n)), None)
         if col_match is not None:
             requested_field = col_match
 
     if requested_field:
         matches = matches[[requested_field]]
     return ("lookup", matches, f"Found {len(matches):,} matching record(s) for {id_col} {requested_id}.")
+
+def fast_count_command(df, command):
+    text = command.strip().lower()
+    if re.search(r"\bhow many\b|\bcount\b|\bnumber of\b", text):
+        # Count all rows unless a department/category/name filter is explicitly requested.
+        return ("message", f"Dataset contains {len(df):,} records across {len(df.columns)} columns.", "Dataset count")
+    return None
 
 upload = st.file_uploader("Upload Excel, CSV, or workbook data", type=["xlsx", "xls", "csv"])
 if upload:
@@ -375,8 +392,9 @@ if upload:
         if st.button("Run command", type="primary", disabled=not command.strip()):
             try:
                 quick_result = fast_lookup_command(df, command)
-                if quick_result is not None:
-                    st.session_state.last_result = quick_result
+                count_result = fast_count_command(df, command) if quick_result is None else None
+                if quick_result is not None or count_result is not None:
+                    st.session_state.last_result = quick_result if quick_result is not None else count_result
                     st.session_state.pending_edit = None
                 else:
                     plan = ask_ai(command, profile)
