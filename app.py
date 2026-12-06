@@ -1241,6 +1241,76 @@ def fast_multi_field_set_edit(df, command):
     return out, len(assignments), details, f"Updated record {record_id}: {len(assignments)} field(s) changed."
 
 
+def fast_name_filter_targeted_edit(df, command):
+    """Update a uniquely identified row by a person/item name, using actual headers."""
+    text=command.strip(); lower=text.casefold()
+    if not re.search(r"\b(update|change|set|edit|modify|make|replace|put)\b",lower): return None
+    aliases={
+      "first name":["first name","firstname","given name","forename"],
+      "last name":["last name","lastname","surname","family name"],
+      "salary":["salary","pay","wage","compensation","income"],
+      "department":["department","dept","division","team"], "age":["age","years old"],
+      "email":["email","e mail","e-mail"],
+      "selling price":["selling price","sell price","sale price","retail price"],
+      "cost price":["cost price","purchase price","buying price","unit cost"],
+      "price":["price","unit price"], "quantity":["quantity","qty","stock","stock quantity","units"],
+      "category":["category","product category","type"], "status":["status"],
+      "supplier":["supplier","vendor"], "marks":["marks","score","grade","points"],
+      "sales":["sales","revenue","turnover"], "profit":["profit","earnings"],
+      "discount":["discount"], "balance":["balance","account balance"],
+      "city":["city","town"], "state":["state","province"], "country":["country"],
+      "date":["date","order date","joining date"]}
+    norm=lambda x: re.sub(r"[^a-z0-9]+"," ",str(x).casefold()).strip()
+    found=[]
+    for col in df.columns:
+        h=norm(col); cleaned=" ".join(t for t in h.split() if t not in {"e","emp","employee","staff","student","customer","product","order","part","inr","usd","eur","gbp","rs","rupees"})
+        phrases={h,cleaned}
+        for canonical, vals in aliases.items():
+            if cleaned in {norm(v) for v in vals+[canonical]}: phrases.update(vals); phrases.add(canonical)
+        hits=[p for p in phrases if p and re.search(rf"(?<![a-z0-9]){re.escape(p)}(?![a-z0-9])",lower)]
+        if hits: found.append((max(map(len,hits)),col,hits))
+    if not found:return None
+    longest=max(x[0] for x in found); fields=[x for x in found if x[0]==longest]
+    if len({x[1] for x in fields})!=1:return None
+    field_col=fields[0][1]
+    field_match=max((re.search(rf"(?<![a-z0-9]){re.escape(p)}(?![a-z0-9])",lower) for p in fields[0][2]),key=lambda m:m.end()-m.start() if m else 0,default=None)
+    if not field_match:return None
+    vm=re.search(r"\b(?:to|as|=)\s*(.+?)\s*(?:please)?$",text[field_match.end():],re.I)
+    if not vm:return None
+    raw=vm.group(1).strip(" \\t'\".,;")
+    if not raw or re.search(r"\b(and|also|with|then|plus)\b",raw,re.I):return None
+    prefix=text[:field_match.start()].strip()
+    prefix=re.sub(r"^\s*(update|change|set|edit|modify|make|replace|put)\s+","",prefix,flags=re.I)
+    prefix=re.sub(r"^\s*(the|a|an)\s+","",prefix,flags=re.I)
+    prefix=re.sub(r"\b(employee|staff|student|customer|product|order|part|item|person|record|id|name|named|called|whose)\b"," ",prefix,flags=re.I)
+    target_text=norm(prefix)
+    if not target_text:return None
+    text_cols=[c for c in df.columns if not pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_datetime64_any_dtype(df[c])]
+    mask=pd.Series(False,index=df.index)
+    for c in text_cols: mask |= df[c].astype(str).str.casefold().str.strip()==target_text
+    rows=df[mask]
+    # A full name can be split across separate first/last-name columns.
+    if rows.empty and len(text_cols) > 1:
+        combined = df[text_cols].astype(str).apply(lambda row: " ".join(row).casefold(), axis=1)
+        rows = df[combined.str.contains(re.escape(target_text), na=False, regex=True)]
+    if rows.empty:
+        contains=pd.Series(False,index=df.index)
+        for c in text_cols: contains |= df[c].astype(str).str.casefold().str.contains(re.escape(target_text),na=False,regex=True)
+        rows=df[contains]
+    if len(rows)!=1:return None
+    value=raw
+    if pd.api.types.is_numeric_dtype(df[field_col]):
+        value=pd.to_numeric(pd.Series([raw]),errors="coerce").iloc[0]
+        if pd.isna(value):return None
+    elif pd.api.types.is_bool_dtype(df[field_col]):
+        if raw.casefold() in {"true","yes","1","active"}:value=True
+        elif raw.casefold() in {"false","no","0","inactive"}:value=False
+        else:return None
+    idx=rows.index[0]; old=df.at[idx,field_col]; updated=df.copy(); updated.at[idx,field_col]=value
+    details=pd.DataFrame([{"Row":idx,"Column":str(field_col),"Old value":str(old),"New value":str(value)}])
+    return updated,1,details,f"Updated matching record '{target_text}': {field_col} changed."
+
+
 upload = st.file_uploader("Upload Excel, CSV, or workbook data", type=["xlsx", "xls", "csv"])
 if upload:
     try:
@@ -1275,6 +1345,8 @@ if upload:
                 multi_edit = complete_multi_edit if complete_multi_edit is not None else (
                     natural_edit if natural_edit is not None else fast_multi_edit_command(df, command)
                 )
+                if multi_edit is None:
+                    multi_edit = fast_name_filter_targeted_edit(df, command)
                 if multi_edit is not None:
                     new_df, count, details, summary = multi_edit
                     st.session_state.pending_edit = new_df
