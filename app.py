@@ -1095,6 +1095,99 @@ def fast_header_aware_edit(df, command):
     }])
     return updated, 1, detail, f"Updated record {requested_id}: {col} changed."
 
+
+def fast_structural_command(df, command):
+    """Safely handle clear add/delete row or column commands using uploaded headers."""
+    text = command.strip()
+    lower = text.casefold()
+
+    # Delete/drop a named column; match the real header, not a guessed alias.
+    if re.search(r"\b(delete|remove|drop)\s+(?:the\s+)?(?:column|field)\b", lower):
+        tail = re.sub(r"^.*?\b(?:column|field)\b", "", text, flags=re.I).strip(" :\"'")
+        norm = lambda x: re.sub(r"[^a-z0-9]+", " ", str(x).casefold()).strip()
+        matches = [c for c in df.columns if norm(c) == norm(tail)]
+        if len(matches) == 1:
+            col = matches[0]
+            out = df.drop(columns=[col])
+            details = pd.DataFrame([{"Action":"Deleted column","Column":str(col),"Old value":"column and its values","New value":"removed"}])
+            return out, 1, details, f"Deleted column '{col}'."
+        if tail:
+            raise ValueError(f"Couldn't uniquely match column '{tail}' to the uploaded headers. Nothing changed.")
+
+    # Delete one record by explicit ID, or by 1-based row number.
+    delete_record = re.search(r"\b(delete|remove|drop)\s+(?:the\s+)?(?:row|record)\b", lower)
+    delete_entity = re.search(r"\b(delete|remove|drop)\s+(?:the\s+)?(?:employee|staff|student|customer|product|order|part|item)\s+(?:id\s*)?#?\s*([A-Za-z0-9_-]+)\b", text, re.I)
+    if delete_record or delete_entity:
+        id_match = re.search(r"\b(?:id|number|no\.?|#)\s*[:#]?\s*([A-Za-z0-9_-]+)\b", text, re.I)
+        if delete_entity:
+            id_match = re.match(r".*", delete_entity.group(2))
+        row_match = re.search(r"\b(?:row|record)\s+(?:number\s+)?#?(\d+)\b", text, re.I)
+        if id_match:
+            value = delete_entity.group(2) if delete_entity else id_match.group(1)
+            id_cols = [c for c in df.columns if re.search(r"\b(id|code|number|no)\b", re.sub(r"[^a-z0-9]+"," ",str(c).casefold()))]
+            candidates = []
+            for c in id_cols:
+                m = df[df[c].astype(str).str.strip().str.casefold() == value.casefold()]
+                if not m.empty: candidates.append((c,m))
+            if len(candidates) != 1 or len(candidates[0][1]) != 1:
+                raise ValueError(f"Record identifier '{value}' wasn't a unique match. Nothing changed.")
+            col, match = candidates[0]
+            idx = match.index[0]
+        elif row_match:
+            num = int(row_match.group(1))
+            if num < 1 or num > len(df):
+                raise ValueError(f"Row number {num} is outside the dataset. Nothing changed.")
+            idx = df.index[num-1]
+        else:
+            raise ValueError("Specify a unique record ID or row number to delete. Nothing changed.")
+        out = df.drop(index=idx).reset_index(drop=True)
+        details = pd.DataFrame([{"Action":"Deleted row","Row":str(idx),"Old value":"record","New value":"removed"}])
+        return out, 1, details, "Deleted the requested row."
+
+    return None
+
+
+def fast_numeric_analysis(df, command):
+    """Run straightforward arithmetic/statistical questions directly on actual columns."""
+    text = command.strip().casefold()
+    if re.search(r"\b(update|change|set|edit|delete|remove|add|insert|create)\b", text):
+        return None
+    operation = None
+    if re.search(r"\b(average|avg|mean)\b", text): operation = "mean"
+    elif re.search(r"\b(total|sum|summation)\b", text): operation = "sum"
+    elif re.search(r"\b(minimum|min|lowest|smallest)\b", text): operation = "min"
+    elif re.search(r"\b(maximum|max|highest|largest)\b", text): operation = "max"
+    if not operation:
+        return None
+
+    # Resolve a field from actual headers, including headers with prefixes/units.
+    norm = lambda x: re.sub(r"[^a-z0-9]+", " ", str(x).casefold()).strip()
+    header_candidates = []
+    for col in df.columns:
+        h = norm(col)
+        cleaned = re.sub(r"^(employee|emp|staff|student|customer|product|item|e)\s+", "", h)
+        cleaned = re.sub(r"\b(inr|usd|eur|gbp|rupees|percent|percentage)\b", "", cleaned).strip()
+        if cleaned and (re.search(rf"(?<![a-z0-9]){re.escape(cleaned)}(?![a-z0-9])", text) or
+                       re.search(rf"(?<![a-z0-9]){re.escape(h)}(?![a-z0-9])", text)):
+            if pd.api.types.is_numeric_dtype(df[col]) or pd.to_numeric(df[col], errors="coerce").notna().any():
+                header_candidates.append(col)
+    if not header_candidates:
+        return None
+    # Prefer the longest specific header match; don't choose arbitrarily on a tie.
+    scores = [(len(norm(c)), c) for c in header_candidates]
+    best_len = max(x[0] for x in scores)
+    best = [c for n,c in scores if n == best_len]
+    if len(best) != 1:
+        return None
+    col = best[0]
+    values = pd.to_numeric(df[col], errors="coerce").dropna()
+    if values.empty:
+        raise ValueError(f"No numeric values found in '{col}'.")
+    result = {"mean":values.mean(), "sum":values.sum(), "min":values.min(), "max":values.max()}[operation]
+    label = {"mean":"Average","sum":"Total","min":"Minimum","max":"Maximum"}[operation]
+    result_df = pd.DataFrame([{label:result, "Column":str(col), "Values counted":len(values)}])
+    return ("analysis", result_df, f"{label} {col}: {result:g} (from {len(values)} numeric values).")
+
 upload = st.file_uploader("Upload Excel, CSV, or workbook data", type=["xlsx", "xls", "csv"])
 if upload:
     try:
@@ -1119,11 +1212,28 @@ if upload:
             st.session_state.pending_edit = None
             st.session_state.edit_details = None
             try:
+                # Deterministic local operations first: structural edits and basic arithmetic.
+                structural = fast_structural_command(df, command)
+                numeric_analysis = fast_numeric_analysis(df, command) if structural is None else None
+                if structural is not None:
+                    new_df, count, details, summary = structural
+                    st.session_state.pending_edit = new_df
+                    st.session_state.edit_count = count
+                    st.session_state.edit_summary = summary
+                    st.session_state.edit_details = details
+                    st.session_state.last_result = None
+                    handled_multi_edit = True
+                elif numeric_analysis is not None:
+                    st.session_state.last_result = numeric_analysis
+                    st.session_state.pending_edit = None
+                    handled_multi_edit = True
+                else:
+                    handled_multi_edit = False
                 # Header-first local understanding: use actual uploaded columns and ID fields.
-                header_edit = fast_header_aware_edit(df, command)
-                natural_edit = header_edit if header_edit is not None else fast_natural_numeric_edit(df, command)
-                multi_edit = natural_edit if natural_edit is not None else fast_multi_edit_command(df, command)
-                if multi_edit is not None:
+                header_edit = fast_header_aware_edit(df, command) if not handled_multi_edit else None
+                natural_edit = header_edit if header_edit is not None else fast_natural_numeric_edit(df, command) if not handled_multi_edit else None
+                multi_edit = natural_edit if natural_edit is not None else fast_multi_edit_command(df, command) if not handled_multi_edit else None
+                if not handled_multi_edit and multi_edit is not None:
                     new_df, count, details, summary = multi_edit
                     st.session_state.pending_edit = new_df
                     st.session_state.edit_count = count
@@ -1133,10 +1243,8 @@ if upload:
                     quick_result = None
                     count_result = None
                     handled_multi_edit = True
-                else:
-                    handled_multi_edit = False
+                elif not handled_multi_edit:
                     quick_result = fast_lookup_command(df, command)
-                if not handled_multi_edit:
                     count_result = fast_count_command(df, command) if quick_result is None else None
                     if quick_result is not None or count_result is not None:
                         st.session_state.last_result = quick_result if quick_result is not None else count_result
