@@ -28,14 +28,49 @@ def read_upload(file):
 
 
 def profile_data(df):
+    # Fast, header-first profiling: inspect column labels, types, representative
+    # values, uniqueness, missingness, and numeric/date ranges without sending
+    # the entire workbook to the AI model.
+    columns_profile = {}
+    normalized_headers = {}
+    for col in df.columns:
+        name = str(col)
+        series = df[col]
+        normalized_headers[name] = re.sub(r"[^a-z0-9]+", " ", name.casefold()).strip()
+        examples = series.dropna().astype(str).drop_duplicates().head(6).tolist()
+        info = {
+            "actual_header": name,
+            "normalized_header": normalized_headers[name],
+            "dtype": str(series.dtype),
+            "non_null_count": int(series.notna().sum()),
+            "missing_count": int(series.isna().sum()),
+            "unique_count": int(series.nunique(dropna=True)),
+            "example_values": examples,
+        }
+        if pd.api.types.is_numeric_dtype(series):
+            numeric = pd.to_numeric(series, errors="coerce").dropna()
+            if not numeric.empty:
+                info["numeric_min"] = float(numeric.min())
+                info["numeric_max"] = float(numeric.max())
+                info["numeric_mean"] = float(numeric.mean())
+        if pd.api.types.is_datetime64_any_dtype(series):
+            dates = series.dropna()
+            if not dates.empty:
+                info["date_min"] = str(dates.min())
+                info["date_max"] = str(dates.max())
+        columns_profile[name] = info
+
     return {
         "row_count": int(len(df)),
+        "column_count": int(len(df.columns)),
         "column_names": [str(c) for c in df.columns],
+        "headers_exact_in_order": [str(c) for c in df.columns],
         "header_analysis": {
             "headers_as_uploaded": [str(c) for c in df.columns],
-            "normalized_headers": {str(c): re.sub(r"[^a-z0-9]+", " ", str(c).casefold()).strip() for c in df.columns},
+            "normalized_headers": normalized_headers,
             "first_data_row": df.head(1).astype(object).where(pd.notna(df.head(1)), None).to_dict("records"),
         },
+        "columns_profile": columns_profile,
         "data_types": {str(c): str(df[c].dtype) for c in df.columns},
         "numeric_columns": [str(c) for c in df.select_dtypes(include="number").columns],
         "missing_by_column": {str(c): int(n) for c, n in df.isna().sum().items()},
@@ -1060,257 +1095,6 @@ def fast_header_aware_edit(df, command):
     }])
     return updated, 1, detail, f"Updated record {requested_id}: {col} changed."
 
-
-def fast_multi_field_set_edit(df, command):
-    """
-    Header-driven multi-field SET interpreter.
-    Only activates when it finds 2+ distinct field/value clauses, so existing
-    single-field and numeric-change fast paths remain intact.
-    It uses the uploaded sheet's actual headers and refuses ambiguous mappings.
-    """
-    text = command.strip()
-    lower = text.casefold()
-    if not re.search(r"\b(update|change|set|edit|modify|make|replace|put)\b", lower):
-        return None
-
-    # Locate a specific record. The entity name helps select the matching ID header.
-    id_match = re.search(
-        r"\b(?:update|change|set|edit|modify|make|replace|put)\s+"
-        r"([a-z][a-z0-9_-]{1,25})\s+(?:id\s*)?#?\s*([a-z0-9][a-z0-9_-]*)\b",
-        lower,
-    )
-    if not id_match:
-        id_match = re.search(
-            r"\b(employee|staff|student|customer|product|order|part|item|record|person)\s+"
-            r"(?:id\s*)?#?\s*([a-z0-9][a-z0-9_-]*)\b",
-            lower,
-        )
-    if not id_match:
-        return None
-    entity, record_id = id_match.group(1), id_match.group(2)
-
-    id_columns = []
-    for col in df.columns:
-        norm = re.sub(r"[^a-z0-9]+", " ", str(col).casefold()).strip()
-        if re.search(r"\b(id|code|number|no)\b", norm):
-            id_columns.append(col)
-    if not id_columns:
-        return None
-    scored = []
-    for col in id_columns:
-        norm = re.sub(r"[^a-z0-9]+", " ", str(col).casefold()).strip()
-        score = sum(word in norm.split() for word in re.sub(r"[^a-z0-9]+", " ", entity).split())
-        scored.append((score, col))
-    best_score = max(score for score, _ in scored)
-    best_cols = [col for score, col in scored if score == best_score]
-    if len(best_cols) != 1:
-        if len(id_columns) == 1:
-            best_cols = id_columns
-        else:
-            return None
-    id_col = best_cols[0]
-    values = df[id_col].astype(str).str.strip().str.casefold()
-    target = df[values == record_id.casefold()]
-    if target.empty:
-        numeric = pd.to_numeric(pd.Series([record_id]), errors="coerce").iloc[0]
-        if pd.notna(numeric):
-            target = df[pd.to_numeric(df[id_col], errors="coerce") == numeric]
-    if len(target) != 1:
-        return None
-
-    # Synonyms are added only to real columns whose header supports that concept.
-    alias_groups = {
-        "selling price": ["selling price", "sell price", "sale price", "retail price"],
-        "cost price": ["cost price", "purchase price", "buying price", "unit cost"],
-        "stock quantity": ["stock quantity", "stock", "quantity", "qty", "units in stock"],
-        "product name": ["product name", "item name", "item description"],
-        "first name": ["first name", "firstname", "given name", "forename"],
-        "last name": ["last name", "lastname", "surname", "family name"],
-        "department": ["department", "dept", "division", "team"],
-        "salary": ["salary", "pay", "wage", "compensation", "income"],
-        "email": ["email", "e mail", "e-mail"],
-        "age": ["age", "years old"],
-        "category": ["category", "product category", "type"],
-        "status": ["status"],
-        "supplier": ["supplier", "vendor"],
-        "quantity": ["quantity", "qty", "units"],
-        "price": ["price", "unit price"],
-        "cost": ["cost", "unit cost"],
-        "marks": ["marks", "score", "grade", "points"],
-        "sales": ["sales", "revenue", "turnover"],
-        "profit": ["profit", "earnings"],
-        "discount": ["discount"],
-        "balance": ["balance", "account balance"],
-        "city": ["city", "town"],
-        "state": ["state", "province"],
-        "country": ["country"],
-        "date": ["date", "order date", "joining date"],
-    }
-    unit_suffixes = {"inr", "usd", "eur", "gbp", "rs", "rupees", "dollars", "percent", "percentage"}
-    header_norm = {}
-    for col in df.columns:
-        if col == id_col:
-            continue
-        n = re.sub(r"[^a-z0-9]+", " ", str(col).casefold()).strip()
-        tokens = [t for t in n.split() if t not in unit_suffixes]
-        header_norm[col] = " ".join(tokens)
-
-    # Create only semantically supported aliases; don't map ambiguous generic "price"
-    # when both cost and selling price columns exist.
-    phrases = {}
-    for col, normalized in header_norm.items():
-        phrases[normalized] = col
-        for canonical, aliases in alias_groups.items():
-            canon = re.sub(r"[^a-z0-9]+", " ", canonical).strip()
-            if normalized == canon or normalized in {
-                re.sub(r"[^a-z0-9]+", " ", alias).strip() for alias in aliases
-            }:
-                for alias in aliases + [canonical]:
-                    phrases[re.sub(r"[^a-z0-9]+", " ", alias).strip()] = col
-
-    # Remove generic aliases when they would point to more than one distinct column.
-    for generic in ("price", "cost", "quantity", "name", "type", "status"):
-        mapped = {col for phrase, col in phrases.items() if phrase == generic}
-        if len(mapped) > 1:
-            phrases.pop(generic, None)
-    # Keep longest header/synonym phrases first, avoiding nested matches like "price"
-    # inside "selling price".
-    ordered = sorted((p for p in phrases if p), key=len, reverse=True)
-    field_pattern = re.compile(
-        r"(?<![a-z0-9])(?P<field>" + "|".join(re.escape(p) for p in ordered) + r")(?![a-z0-9])",
-        re.I,
-    )
-    mentions = []
-    for m in field_pattern.finditer(text):
-        col = phrases.get(m.group("field").casefold())
-        if col is None:
-            continue
-        # Drop overlapping shorter aliases if a longer field mention already covers them.
-        if mentions and m.start() < mentions[-1]["end"]:
-            continue
-        mentions.append({"start": m.start(), "end": m.end(), "col": col, "phrase": m.group("field")})
-
-    if len(mentions) < 2:
-        return None
-
-    parsed = []
-    for i, mention in enumerate(mentions):
-        end = mentions[i + 1]["start"] if i + 1 < len(mentions) else len(text)
-        value_text = text[mention["end"]:end].strip(" \t,;.")
-        value_text = re.sub(r"^(?:to|as|is|be|with|at|=|and|also|then|plus)\s+", "", value_text, flags=re.I)
-        value_text = re.sub(r"\s+(?:and|also|with|then|plus)\s*$", "", value_text, flags=re.I).strip(" \t,;.")
-        value_text = re.sub(r"^(?:to|as|is|be|=)\s+", "", value_text, flags=re.I).strip(" \t,;.")
-        value_text = re.sub(r"\s+(?:please|thanks|thank you)$", "", value_text, flags=re.I).strip()
-        if not value_text:
-            return None
-        # If a numeric field's value appears to contain an additional clause
-        # whose field couldn't be mapped to a real header, defer to AI rather
-        # than accidentally writing the whole tail into one field.
-        if pd.api.types.is_numeric_dtype(df[mention["col"]]) and re.search(
-            r"\\b(?:and|also|then|with)\\s+[a-z][a-z0-9 _-]{1,35}\\s+(?:to|as|is|=)\\s*[^,;]+$",
-            value_text,
-            re.I,
-        ):
-            return None
-        parsed.append((mention["col"], value_text))
-
-    # Reject ambiguous repeated field assignments rather than applying a partial request.
-    assignments = {}
-    for col, value in parsed:
-        if col in assignments and str(assignments[col]).casefold() != str(value).casefold():
-            raise ValueError(f"Two different values were requested for '{col}'. No changes made.")
-        assignments[col] = value
-
-    out = df.copy()
-    row_idx = target.index[0]
-    detail_rows = []
-    for col, raw_value in assignments.items():
-        old_value = out.at[row_idx, col]
-        new_value = raw_value
-        if pd.api.types.is_numeric_dtype(out[col]):
-            numeric = pd.to_numeric(pd.Series([raw_value]), errors="coerce").iloc[0]
-            if pd.isna(numeric):
-                raise ValueError(f"'{raw_value}' is not a valid number for column '{col}'. No changes made.")
-            new_value = numeric
-        out.at[row_idx, col] = new_value
-        detail_rows.append({
-            "Row": row_idx, "Column": str(col),
-            "Old value": str(old_value), "New value": str(new_value),
-        })
-    details = pd.DataFrame(detail_rows)
-    return out, len(assignments), details, f"Updated record {record_id}: {len(assignments)} field(s) changed."
-
-
-def fast_name_filter_targeted_edit(df, command):
-    """Update a uniquely identified row by a person/item name, using actual headers."""
-    text=command.strip(); lower=text.casefold()
-    if not re.search(r"\b(update|change|set|edit|modify|make|replace|put)\b",lower): return None
-    aliases={
-      "first name":["first name","firstname","given name","forename"],
-      "last name":["last name","lastname","surname","family name"],
-      "salary":["salary","pay","wage","compensation","income"],
-      "department":["department","dept","division","team"], "age":["age","years old"],
-      "email":["email","e mail","e-mail"],
-      "selling price":["selling price","sell price","sale price","retail price"],
-      "cost price":["cost price","purchase price","buying price","unit cost"],
-      "price":["price","unit price"], "quantity":["quantity","qty","stock","stock quantity","units"],
-      "category":["category","product category","type"], "status":["status"],
-      "supplier":["supplier","vendor"], "marks":["marks","score","grade","points"],
-      "sales":["sales","revenue","turnover"], "profit":["profit","earnings"],
-      "discount":["discount"], "balance":["balance","account balance"],
-      "city":["city","town"], "state":["state","province"], "country":["country"],
-      "date":["date","order date","joining date"]}
-    norm=lambda x: re.sub(r"[^a-z0-9]+"," ",str(x).casefold()).strip()
-    found=[]
-    for col in df.columns:
-        h=norm(col); cleaned=" ".join(t for t in h.split() if t not in {"e","emp","employee","staff","student","customer","product","order","part","inr","usd","eur","gbp","rs","rupees"})
-        phrases={h,cleaned}
-        for canonical, vals in aliases.items():
-            if cleaned in {norm(v) for v in vals+[canonical]}: phrases.update(vals); phrases.add(canonical)
-        hits=[p for p in phrases if p and re.search(rf"(?<![a-z0-9]){re.escape(p)}(?![a-z0-9])",lower)]
-        if hits: found.append((max(map(len,hits)),col,hits))
-    if not found:return None
-    longest=max(x[0] for x in found); fields=[x for x in found if x[0]==longest]
-    if len({x[1] for x in fields})!=1:return None
-    field_col=fields[0][1]
-    field_match=max((re.search(rf"(?<![a-z0-9]){re.escape(p)}(?![a-z0-9])",lower) for p in fields[0][2]),key=lambda m:m.end()-m.start() if m else 0,default=None)
-    if not field_match:return None
-    vm=re.search(r"\b(?:to|as|=)\s*(.+?)\s*(?:please)?$",text[field_match.end():],re.I)
-    if not vm:return None
-    raw=vm.group(1).strip(" \\t'\".,;")
-    if not raw or re.search(r"\b(and|also|with|then|plus)\b",raw,re.I):return None
-    prefix=text[:field_match.start()].strip()
-    prefix=re.sub(r"^\s*(update|change|set|edit|modify|make|replace|put)\s+","",prefix,flags=re.I)
-    prefix=re.sub(r"^\s*(the|a|an)\s+","",prefix,flags=re.I)
-    prefix=re.sub(r"\b(employee|staff|student|customer|product|order|part|item|person|record|id|name|named|called|whose)\b"," ",prefix,flags=re.I)
-    target_text=norm(prefix)
-    if not target_text:return None
-    text_cols=[c for c in df.columns if not pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_datetime64_any_dtype(df[c])]
-    mask=pd.Series(False,index=df.index)
-    for c in text_cols: mask |= df[c].astype(str).str.casefold().str.strip()==target_text
-    rows=df[mask]
-    # A full name can be split across separate first/last-name columns.
-    if rows.empty and len(text_cols) > 1:
-        combined = df[text_cols].astype(str).apply(lambda row: " ".join(row).casefold(), axis=1)
-        rows = df[combined.str.contains(re.escape(target_text), na=False, regex=True)]
-    if rows.empty:
-        contains=pd.Series(False,index=df.index)
-        for c in text_cols: contains |= df[c].astype(str).str.casefold().str.contains(re.escape(target_text),na=False,regex=True)
-        rows=df[contains]
-    if len(rows)!=1:return None
-    value=raw
-    if pd.api.types.is_numeric_dtype(df[field_col]):
-        value=pd.to_numeric(pd.Series([raw]),errors="coerce").iloc[0]
-        if pd.isna(value):return None
-    elif pd.api.types.is_bool_dtype(df[field_col]):
-        if raw.casefold() in {"true","yes","1","active"}:value=True
-        elif raw.casefold() in {"false","no","0","inactive"}:value=False
-        else:return None
-    idx=rows.index[0]; old=df.at[idx,field_col]; updated=df.copy(); updated.at[idx,field_col]=value
-    details=pd.DataFrame([{"Row":idx,"Column":str(field_col),"Old value":str(old),"New value":str(value)}])
-    return updated,1,details,f"Updated matching record '{target_text}': {field_col} changed."
-
-
 upload = st.file_uploader("Upload Excel, CSV, or workbook data", type=["xlsx", "xls", "csv"])
 if upload:
     try:
@@ -1336,17 +1120,9 @@ if upload:
             st.session_state.edit_details = None
             try:
                 # Header-first local understanding: use actual uploaded columns and ID fields.
-                # New multi-field parser runs first only when it confidently identifies
-                # at least two real header/value assignments. Existing successful
-                # single-update and numeric-command fast paths remain unchanged as fallbacks.
-                complete_multi_edit = fast_multi_field_set_edit(df, command)
-                header_edit = None if complete_multi_edit is not None else fast_header_aware_edit(df, command)
+                header_edit = fast_header_aware_edit(df, command)
                 natural_edit = header_edit if header_edit is not None else fast_natural_numeric_edit(df, command)
-                multi_edit = complete_multi_edit if complete_multi_edit is not None else (
-                    natural_edit if natural_edit is not None else fast_multi_edit_command(df, command)
-                )
-                if multi_edit is None:
-                    multi_edit = fast_name_filter_targeted_edit(df, command)
+                multi_edit = natural_edit if natural_edit is not None else fast_multi_edit_command(df, command)
                 if multi_edit is not None:
                     new_df, count, details, summary = multi_edit
                     st.session_state.pending_edit = new_df
