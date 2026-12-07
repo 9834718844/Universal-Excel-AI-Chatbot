@@ -1,6 +1,8 @@
 import io
 import json
 import re
+import zipfile
+from datetime import datetime
 
 import pandas as pd
 import streamlit as st
@@ -488,6 +490,18 @@ def make_download(df, filename):
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         df.to_excel(writer, index=False, sheet_name="Data")
     return buffer.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "updated_data.xlsx"
+
+
+def make_backup_zip(df, source_filename, audit_log):
+    """Create a downloadable backup containing the current workbook and audit log."""
+    workbook_bytes, _, workbook_name = make_download(df, source_filename)
+    audit_bytes = json.dumps(audit_log, default=str, indent=2).encode("utf-8")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(workbook_name, workbook_bytes)
+        archive.writestr("change_history.json", audit_bytes)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return buffer.getvalue(), f"excel_backup_{stamp}.zip"
 
 
 def run_analysis(df, plan):
@@ -1097,14 +1111,105 @@ def fast_header_aware_edit(df, command):
 
 
 def fast_structural_command(df, command):
-    """Safely handle clear add/delete row or column commands using uploaded headers."""
+    """Deterministic row/column operations, including row-wise copy from existing columns."""
     text = command.strip()
     lower = text.casefold()
+    norm = lambda x: re.sub(r"[^a-z0-9]+", " ", str(x).casefold()).strip()
+
+    # Add a column, optionally populate each row from a previously existing column,
+    # a literal value, or a comma/semicolon-separated list of values.
+    add_col = re.search(r"\b(?:add|create|insert|append)\s+(?:a\s+|new\s+)?column\s+(.+)$", text, re.I)
+    if add_col:
+        tail = add_col.group(1).strip().strip("`\"'")
+        name = tail
+        source_col = None
+        fill_value = None
+        values = None
+
+        # Syntax examples: "Add column e_work from e_id", "Add column e_work using employee_id",
+        # "Add column e_work and copy values from e_id", "Add column Flag with value Active".
+        source_match = re.search(r"\s+(?:from|using|copy(?:\s+values)?\s+from|based\s+on|same\s+as)\s+(.+)$", tail, re.I)
+        literal_match = re.search(r"\s+with\s+(?:value\s+)?(.+)$", tail, re.I)
+        list_match = re.search(r"\s+(?:with\s+values|values)\s*[:=]\s*(.+)$", tail, re.I)
+        populate = re.search(r"\s+and\s+(?:fill|populate|copy)\s+(?:it\s+)?(?:row\s+by\s+row\s+)?(?:from|with|using)\s+(.+)$", tail, re.I)
+
+        if populate:
+            name = tail[:populate.start()].strip().strip("`\"'")
+            source_requested = populate.group(1).strip().strip("`\"'")
+            matches = [c for c in df.columns if norm(c) == norm(source_requested)]
+            if len(matches) != 1:
+                raise ValueError(f"Source column '{source_requested}' did not uniquely match an existing header. Nothing changed.")
+            source_col = matches[0]
+        elif source_match:
+            name = tail[:source_match.start()].strip().strip("`\"'")
+            source_requested = source_match.group(1).strip().strip("`\"'")
+            matches = [c for c in df.columns if norm(c) == norm(source_requested)]
+            if len(matches) != 1:
+                raise ValueError(f"Source column '{source_requested}' did not uniquely match an existing header. Nothing changed.")
+            source_col = matches[0]
+        elif list_match:
+            name = tail[:list_match.start()].strip().strip("`\"'")
+            values = [v.strip().strip("`\"'") for v in re.split(r"[,;]", list_match.group(1))]
+            if len(values) != len(df):
+                raise ValueError(f"You supplied {len(values)} values but the sheet has {len(df)} data rows. Give exactly one value per row.")
+        elif literal_match:
+            name = tail[:literal_match.start()].strip().strip("`\"'")
+            fill_value = literal_match.group(1).strip().lstrip("=").strip().strip("`\"'")
+
+        if not name:
+            raise ValueError("Please specify the new column header.")
+        if name in df.columns:
+            raise ValueError(f"Column '{name}' already exists. Nothing changed.")
+        out = df.copy()
+        if source_col is not None:
+            out[name] = out[source_col].copy()
+            description = f"Copied each row from existing column '{source_col}'."
+            new_value_display = f"Row-wise copy from {source_col}"
+        elif values is not None:
+            out[name] = values
+            description = "Added one supplied value per data row."
+            new_value_display = "Individual values by row"
+        else:
+            out[name] = fill_value
+            description = "Filled all rows with the supplied value." if fill_value is not None else "Added as a blank column."
+            new_value_display = "<blank>" if fill_value is None else fill_value
+        details = pd.DataFrame([{
+            "Action": "Added column", "Column": name,
+            "Old value": "<column absent>", "New value": new_value_display,
+            "Source column": str(source_col) if source_col is not None else ""
+        }])
+        return out, len(out), details, f"Added column '{name}'. {description}"
+
+    # Add a row by specifying existing header/value pairs, e.g. "add row with ID 10, name Sam, age 25".
+    add_row = re.search(r"\b(?:add|insert|append|create)\s+(?:a\s+|new\s+)?(?:row|record)\b(.*)$", text, re.I)
+    if add_row:
+        tail = add_row.group(1).strip(" :;,.\")").strip()
+        if not tail or re.search(r"\b(blank|empty)\b", tail, re.I):
+            new_row = {c: pd.NA for c in df.columns}
+        else:
+            # Parse exact existing headers followed by their values, separated by commas/semicolons.
+            row_values = {}
+            parts = [p.strip() for p in re.split(r"[,;]", tail) if p.strip()]
+            for part in parts:
+                pair = re.match(r"(.+?)\s*(?:=|:|\s+to\s+|\s+is\s+|\s+)\s*(.+)$", part, re.I)
+                if not pair:
+                    continue
+                requested_header = pair.group(1).strip().strip("`\"'")
+                value = pair.group(2).strip().strip("`\"'")
+                matches = [c for c in df.columns if norm(c) == norm(requested_header)]
+                if len(matches) == 1:
+                    row_values[matches[0]] = value
+            if not row_values:
+                # Leave complex/freeform row creation to the AI planner.
+                return None
+            new_row = {c: row_values.get(c, pd.NA) for c in df.columns}
+        out = pd.concat([df, pd.DataFrame([new_row], columns=df.columns)], ignore_index=True)
+        details = pd.DataFrame([{"Action": "Added row", "Column": str(c), "Old value": "<new row>", "New value": str(v)} for c, v in new_row.items() if pd.notna(v)])
+        return out, 1, details, "Added one new row. Unspecified columns are blank."
 
     # Delete/drop a named column; match the real header, not a guessed alias.
     if re.search(r"\b(delete|remove|drop)\s+(?:the\s+)?(?:column|field)\b", lower):
         tail = re.sub(r"^.*?\b(?:column|field)\b", "", text, flags=re.I).strip(" :\"'")
-        norm = lambda x: re.sub(r"[^a-z0-9]+", " ", str(x).casefold()).strip()
         matches = [c for c in df.columns if norm(c) == norm(tail)]
         if len(matches) == 1:
             col = matches[0]
@@ -1119,20 +1224,23 @@ def fast_structural_command(df, command):
     delete_entity = re.search(r"\b(delete|remove|drop)\s+(?:the\s+)?(?:employee|staff|student|customer|product|order|part|item)\s+(?:id\s*)?#?\s*([A-Za-z0-9_-]+)\b", text, re.I)
     if delete_record or delete_entity:
         id_match = re.search(r"\b(?:id|number|no\.?|#)\s*[:#]?\s*([A-Za-z0-9_-]+)\b", text, re.I)
-        if delete_entity:
-            id_match = re.match(r".*", delete_entity.group(2))
         row_match = re.search(r"\b(?:row|record)\s+(?:number\s+)?#?(\d+)\b", text, re.I)
-        if id_match:
-            value = delete_entity.group(2) if delete_entity else id_match.group(1)
-            id_cols = [c for c in df.columns if re.search(r"\b(id|code|number|no)\b", re.sub(r"[^a-z0-9]+"," ",str(c).casefold()))]
-            candidates = []
-            for c in id_cols:
-                m = df[df[c].astype(str).str.strip().str.casefold() == value.casefold()]
-                if not m.empty: candidates.append((c,m))
+        if delete_entity:
+            value = delete_entity.group(2)
+            id_cols = [c for c in df.columns if re.search(r"\b(id|code|number|no)\b", norm(c))]
+            candidates = [(c, df[df[c].astype(str).str.strip().str.casefold() == value.casefold()]) for c in id_cols]
+            candidates = [(c, m) for c, m in candidates if not m.empty]
             if len(candidates) != 1 or len(candidates[0][1]) != 1:
                 raise ValueError(f"Record identifier '{value}' wasn't a unique match. Nothing changed.")
-            col, match = candidates[0]
-            idx = match.index[0]
+            idx = candidates[0][1].index[0]
+        elif id_match:
+            value = id_match.group(1)
+            id_cols = [c for c in df.columns if re.search(r"\b(id|code|number|no)\b", norm(c))]
+            candidates = [(c, df[df[c].astype(str).str.strip().str.casefold() == value.casefold()]) for c in id_cols]
+            candidates = [(c, m) for c, m in candidates if not m.empty]
+            if len(candidates) != 1 or len(candidates[0][1]) != 1:
+                raise ValueError(f"Record identifier '{value}' wasn't a unique match. Nothing changed.")
+            idx = candidates[0][1].index[0]
         elif row_match:
             num = int(row_match.group(1))
             if num < 1 or num > len(df):
@@ -1143,9 +1251,7 @@ def fast_structural_command(df, command):
         out = df.drop(index=idx).reset_index(drop=True)
         details = pd.DataFrame([{"Action":"Deleted row","Row":str(idx),"Old value":"record","New value":"removed"}])
         return out, 1, details, "Deleted the requested row."
-
     return None
-
 
 def fast_numeric_analysis(df, command):
     """Run straightforward arithmetic/statistical questions directly on actual columns."""
@@ -1195,201 +1301,320 @@ if upload:
         if st.session_state.get("file_signature") != signature:
             df_loaded = read_upload(upload)
             st.session_state.dataset = df_loaded
+            # Backend-only version history for reliable undo/redo. Store snapshots
+            # after each committed operation; pending previews are not history.
+            st.session_state.history = [df_loaded.copy(deep=True)]
+            st.session_state.history_index = 0
+            st.session_state.audit_log = []
             st.session_state.file_signature = signature
             st.session_state.file_name = upload.name
             st.session_state.profile = profile_data(df_loaded)
             st.session_state.pending_edit = None
             st.session_state.last_result = None
 
-        df = st.session_state.dataset
-        profile = st.session_state.profile
-        st.caption(f"Data ready: {len(df):,} rows × {len(df.columns)} columns. Column types, missing values, and sample rows profiled automatically.")
+        chatbot_tab, history_tab = st.tabs(["Chatbot", "History"])
+        with chatbot_tab:
+            df = st.session_state.dataset
+            profile = st.session_state.profile
+            st.caption(f"Data ready: {len(df):,} rows × {len(df.columns)} columns. Column types, missing values, and sample rows profiled automatically.")
 
-        command = st.text_input("Your command", placeholder="Find employee ID 1 and show first name")
-        if st.button("Run command", type="primary", disabled=not command.strip()):
-            # Clear the prior command's output so the interface shows only this request.
-            st.session_state.last_result = None
-            st.session_state.pending_edit = None
-            st.session_state.edit_details = None
-            try:
-                # Deterministic local operations first: structural edits and basic arithmetic.
-                structural = fast_structural_command(df, command)
-                numeric_analysis = fast_numeric_analysis(df, command) if structural is None else None
-                if structural is not None:
-                    new_df, count, details, summary = structural
-                    st.session_state.pending_edit = new_df
-                    st.session_state.edit_count = count
-                    st.session_state.edit_summary = summary
-                    st.session_state.edit_details = details
-                    st.session_state.last_result = None
-                    handled_multi_edit = True
-                elif numeric_analysis is not None:
-                    st.session_state.last_result = numeric_analysis
-                    st.session_state.pending_edit = None
-                    handled_multi_edit = True
-                else:
-                    handled_multi_edit = False
-                # Header-first local understanding: use actual uploaded columns and ID fields.
-                header_edit = fast_header_aware_edit(df, command) if not handled_multi_edit else None
-                natural_edit = header_edit if header_edit is not None else fast_natural_numeric_edit(df, command) if not handled_multi_edit else None
-                multi_edit = natural_edit if natural_edit is not None else fast_multi_edit_command(df, command) if not handled_multi_edit else None
-                if not handled_multi_edit and multi_edit is not None:
-                    new_df, count, details, summary = multi_edit
-                    st.session_state.pending_edit = new_df
-                    st.session_state.edit_count = count
-                    st.session_state.edit_summary = summary
-                    st.session_state.edit_details = details
-                    st.session_state.last_result = None
-                    quick_result = None
-                    count_result = None
-                    handled_multi_edit = True
-                elif not handled_multi_edit:
-                    quick_result = fast_lookup_command(df, command)
-                    count_result = fast_count_command(df, command) if quick_result is None else None
-                    if quick_result is not None or count_result is not None:
-                        st.session_state.last_result = quick_result if quick_result is not None else count_result
-                        st.session_state.pending_edit = None
-                    else:
-                        try:
-                            plan = ask_ai(command, profile)
-                        except Exception as first_ai_error:
-                            # Retry once with a repair-focused instruction if the initial model
-                            # response was malformed/incomplete. Technical details stay backend-side.
-                            retry_prompt = (
-                                "Re-read the complete original command and dataset profile. "
-                                "Return one complete valid JSON plan only; do not output code or prose. "
-                                f"Original user request: {command}. "
-                                f"Previous response problem: {type(first_ai_error).__name__}"
-                            )
-                            plan = ask_ai(retry_prompt, profile)
-                        # Second-pass backend recovery: if the first AI plan is incomplete,
-                        # ask the model to re-analyze the original full request and data.
-                        try:
-                            if plan.get("action") == "edit":
-                                plan = auto_resolve_edit_target(df, plan, command)
-                                validate_plan_columns(df, plan)
-                        except Exception as first_plan_error:
-                            repair_command = (
-                                "Re-analyze the ENTIRE original user request and dataset. "
-                                "Fix the prior plan error and return a complete valid JSON plan. "
-                                "Do not omit any requested clauses or operations.\n"
-                                f"Original request: {command}\n"
-                                f"Previous plan: {json.dumps(plan, default=str)}\n"
-                                f"Validation problem: {str(first_plan_error)}"
-                            )
-                            plan = ask_ai(repair_command, profile)
-                            if plan.get("action") == "edit":
-                                plan = auto_resolve_edit_target(df, plan, command)
-                                validate_plan_columns(df, plan)
-                        action = plan.get("action")
-                        if action == "unsupported":
-                            plan = ask_ai(
-                                "Re-read the COMPLETE original request and the actual dataset headers/sample row. "
-                                "Interpret every clause and every requested operation in order. "
-                                "Do not omit any update. Use exact existing headers. If user explicitly asks to add a row, "
-                                "column, or formula, represent that explicitly; never create these without instruction. "
-                                "Return a valid JSON plan and do not use unsupported if the task is clear.\n"
-                                f"Original command: {command}\nDataset profile: {json.dumps(profile, default=str)}"
-                            )
-                            action = plan.get("action")
-                        # A model may incorrectly label an explicit add-row/column request
-                        # as unsupported. Re-ask once with the full command and actual schema.
-                        if action == "unsupported" and re.search(r"\b(add|insert|create|append|new column|new row|new record)\b", command, re.I):
-                            plan = ask_ai(
-                                "Re-analyze the full user request against exact dataset headers. "
-                                "Do not return unsupported for a clear add-row/column request. "
-                                "Only add a row or column when explicitly requested; formula only when explicitly requested. "
-                                "Return valid JSON plan with every requested instruction.\n"
-                                f"Original request: {command}\nDataset profile: {json.dumps(profile, default=str)}"
-                            )
-                            action = plan.get("action")
-                        if action == "lookup":
-                            result = apply_filters(df, plan.get("filters") or [])
-                            requested_cols = plan.get("select_columns") or []
-                            invalid_cols = [c for c in requested_cols if c not in result.columns]
-                            if invalid_cols:
-                                raise ValueError(f"AI selected unknown columns: {invalid_cols}")
-                            if requested_cols:
-                                result = result[requested_cols]
-                            limit = plan.get("limit")
-                            if isinstance(limit, int) and 0 < limit <= 500:
-                                result = result.head(limit)
-                            st.session_state.last_result = ("lookup", result, plan.get("summary", "Matching records"))
-                        elif action == "analysis":
-                            result = run_analysis(df, plan)
-                            st.session_state.last_result = ("analysis", result, plan.get("summary", "Analysis result"))
-                        elif action == "chart":
-                            chart_data = apply_filters(df, plan.get("filters") or [])
-                            st.session_state.last_result = ("chart", (plan, chart_data), plan.get("summary", "Chart"))
-                        elif action in ("edit", "add_column", "add_row"):
-                            if action == "add_column":
-                                plan["operation"] = "add_column"
-                            elif action == "add_row":
-                                plan["operation"] = "add_row"
-                            plan = auto_resolve_edit_target(df, plan, command)
-                            validate_plan_columns(df, plan)
-                            try:
-                                new_df, count, details = execute_edit(df, plan)
-                            except Exception as first_execution_error:
-                                repair_prompt = (
-                                    "Repair the full edit plan after backend validation failed. "
-                                    "Analyze every clause of the original command, map only real columns, "
-                                    "include all requested edits in ordered steps, and return valid JSON. "
-                                    "Do not invent records or values.\n"
-                                    f"Original command: {command}\n"
-                                    f"Previous plan: {json.dumps(plan, default=str)}\n"
-                                    f"Backend issue: {type(first_execution_error).__name__}"
-                                )
-                                repaired_plan = ask_ai(repair_prompt, profile)
-                                if repaired_plan.get("action") != "edit":
-                                    raise ValueError("Repair did not return a valid edit plan.")
-                                repaired_plan = auto_resolve_edit_target(df, repaired_plan, command)
-                                validate_plan_columns(df, repaired_plan)
-                                new_df, count, details = execute_edit(df, repaired_plan)
-                                plan = repaired_plan
-                            st.session_state.pending_edit = new_df
-                            st.session_state.edit_count = count
-                            st.session_state.edit_summary = plan.get("summary", "Update prepared")
-                            st.session_state.edit_details = details
-                            st.session_state.last_result = None
-                        else:
-                            st.session_state.last_result = ("message", plan.get("summary", "I couldn't safely interpret that request. Please rephrase it."), "Response")
-            except Exception as exc:
-                # Log the technical detail server-side for debugging; keep the interface concise.
-                print(f"[Universal Excel AI backend validation/recovery] {type(exc).__name__}: {exc}")
-                st.info("I couldn't verify every requested change against the uploaded data, so nothing was applied. Try a clearer record/field reference or check the result after re-uploading.")
-
-        result_state = st.session_state.get("last_result")
-        if result_state:
-            kind, result, summary = result_state
-            st.write(summary)
-            if kind in ("lookup", "analysis"):
-                st.caption(f"Result: {len(result):,} rows")
-                st.dataframe(result.head(200), use_container_width=True)
-            elif kind == "chart":
-                try:
-                    chart_plan, chart_data = result
-                    chart_result(chart_data, chart_plan)
-                except Exception as exc:
-                    st.warning(str(exc))
-            else:
-                st.write(result)
-
-        pending = st.session_state.get("pending_edit")
-        if pending is not None:
-            st.success(f"{st.session_state.edit_summary} · Records affected: {st.session_state.edit_count:,}")
-            details = st.session_state.get("edit_details")
-            if details is not None and not details.empty:
-                st.dataframe(details.head(100), use_container_width=True)
-            st.dataframe(pending.head(100), use_container_width=True)
-            if st.button("Apply update", type="primary"):
-                st.session_state.dataset = pending.copy()
+            command = st.text_input("Your command", placeholder="Find employee ID 1 and show first name")
+            if st.button("Run command", type="primary", disabled=not command.strip()):
+                st.session_state.current_command = command.strip()
+                # Clear the prior command's output so the interface shows only this request.
+                st.session_state.last_result = None
                 st.session_state.pending_edit = None
-                st.session_state.last_result = ("message", "Update applied to the current session.", "Done")
-                st.rerun()
+                st.session_state.edit_details = None
+                try:
+                    # Deterministic local operations first: structural edits and basic arithmetic.
+                    structural = fast_structural_command(df, command)
+                    numeric_analysis = fast_numeric_analysis(df, command) if structural is None else None
+                    if structural is not None:
+                        new_df, count, details, summary = structural
+                        st.session_state.pending_edit = new_df
+                        st.session_state.edit_count = count
+                        st.session_state.edit_summary = summary
+                        st.session_state.edit_details = details
+                        st.session_state.last_result = None
+                        handled_multi_edit = True
+                    elif numeric_analysis is not None:
+                        st.session_state.last_result = numeric_analysis
+                        st.session_state.pending_edit = None
+                        handled_multi_edit = True
+                    else:
+                        handled_multi_edit = False
+                    # Header-first local understanding: use actual uploaded columns and ID fields.
+                    header_edit = fast_header_aware_edit(df, command) if not handled_multi_edit else None
+                    natural_edit = header_edit if header_edit is not None else fast_natural_numeric_edit(df, command) if not handled_multi_edit else None
+                    multi_edit = natural_edit if natural_edit is not None else fast_multi_edit_command(df, command) if not handled_multi_edit else None
+                    if not handled_multi_edit and multi_edit is not None:
+                        new_df, count, details, summary = multi_edit
+                        st.session_state.pending_edit = new_df
+                        st.session_state.edit_count = count
+                        st.session_state.edit_summary = summary
+                        st.session_state.edit_details = details
+                        st.session_state.last_result = None
+                        quick_result = None
+                        count_result = None
+                        handled_multi_edit = True
+                    elif not handled_multi_edit:
+                        quick_result = fast_lookup_command(df, command)
+                        count_result = fast_count_command(df, command) if quick_result is None else None
+                        if quick_result is not None or count_result is not None:
+                            st.session_state.last_result = quick_result if quick_result is not None else count_result
+                            st.session_state.pending_edit = None
+                        else:
+                            try:
+                                plan = ask_ai(command, profile)
+                            except Exception as first_ai_error:
+                                # Retry once with a repair-focused instruction if the initial model
+                                # response was malformed/incomplete. Technical details stay backend-side.
+                                retry_prompt = (
+                                    "Re-read the complete original command and dataset profile. "
+                                    "Return one complete valid JSON plan only; do not output code or prose. "
+                                    f"Original user request: {command}. "
+                                    f"Previous response problem: {type(first_ai_error).__name__}"
+                                )
+                                plan = ask_ai(retry_prompt, profile)
+                            # Second-pass backend recovery: if the first AI plan is incomplete,
+                            # ask the model to re-analyze the original full request and data.
+                            try:
+                                if plan.get("action") == "edit":
+                                    plan = auto_resolve_edit_target(df, plan, command)
+                                    validate_plan_columns(df, plan)
+                            except Exception as first_plan_error:
+                                repair_command = (
+                                    "Re-analyze the ENTIRE original user request and dataset. "
+                                    "Fix the prior plan error and return a complete valid JSON plan. "
+                                    "Do not omit any requested clauses or operations.\n"
+                                    f"Original request: {command}\n"
+                                    f"Previous plan: {json.dumps(plan, default=str)}\n"
+                                    f"Validation problem: {str(first_plan_error)}"
+                                )
+                                plan = ask_ai(repair_command, profile)
+                                if plan.get("action") == "edit":
+                                    plan = auto_resolve_edit_target(df, plan, command)
+                                    validate_plan_columns(df, plan)
+                            action = plan.get("action")
+                            if action == "unsupported":
+                                plan = ask_ai(
+                                    "Re-read the COMPLETE original request and the actual dataset headers/sample row. "
+                                    "Interpret every clause and every requested operation in order. "
+                                    "Do not omit any update. Use exact existing headers. If user explicitly asks to add a row, "
+                                    "column, or formula, represent that explicitly; never create these without instruction. "
+                                    "Return a valid JSON plan and do not use unsupported if the task is clear.\n"
+                                    f"Original command: {command}\nDataset profile: {json.dumps(profile, default=str)}"
+                                )
+                                action = plan.get("action")
+                            # A model may incorrectly label an explicit add-row/column request
+                            # as unsupported. Re-ask once with the full command and actual schema.
+                            if action == "unsupported" and re.search(r"\b(add|insert|create|append|new column|new row|new record)\b", command, re.I):
+                                plan = ask_ai(
+                                    "Re-analyze the full user request against exact dataset headers. "
+                                    "Do not return unsupported for a clear add-row/column request. "
+                                    "Only add a row or column when explicitly requested; formula only when explicitly requested. "
+                                    "Return valid JSON plan with every requested instruction.\n"
+                                    f"Original request: {command}\nDataset profile: {json.dumps(profile, default=str)}"
+                                )
+                                action = plan.get("action")
+                            if action == "lookup":
+                                result = apply_filters(df, plan.get("filters") or [])
+                                requested_cols = plan.get("select_columns") or []
+                                invalid_cols = [c for c in requested_cols if c not in result.columns]
+                                if invalid_cols:
+                                    raise ValueError(f"AI selected unknown columns: {invalid_cols}")
+                                if requested_cols:
+                                    result = result[requested_cols]
+                                limit = plan.get("limit")
+                                if isinstance(limit, int) and 0 < limit <= 500:
+                                    result = result.head(limit)
+                                st.session_state.last_result = ("lookup", result, plan.get("summary", "Matching records"))
+                            elif action == "analysis":
+                                result = run_analysis(df, plan)
+                                st.session_state.last_result = ("analysis", result, plan.get("summary", "Analysis result"))
+                            elif action == "chart":
+                                chart_data = apply_filters(df, plan.get("filters") or [])
+                                st.session_state.last_result = ("chart", (plan, chart_data), plan.get("summary", "Chart"))
+                            elif action in ("edit", "add_column", "add_row"):
+                                if action == "add_column":
+                                    plan["operation"] = "add_column"
+                                elif action == "add_row":
+                                    plan["operation"] = "add_row"
+                                plan = auto_resolve_edit_target(df, plan, command)
+                                validate_plan_columns(df, plan)
+                                try:
+                                    new_df, count, details = execute_edit(df, plan)
+                                except Exception as first_execution_error:
+                                    repair_prompt = (
+                                        "Repair the full edit plan after backend validation failed. "
+                                        "Analyze every clause of the original command, map only real columns, "
+                                        "include all requested edits in ordered steps, and return valid JSON. "
+                                        "Do not invent records or values.\n"
+                                        f"Original command: {command}\n"
+                                        f"Previous plan: {json.dumps(plan, default=str)}\n"
+                                        f"Backend issue: {type(first_execution_error).__name__}"
+                                    )
+                                    repaired_plan = ask_ai(repair_prompt, profile)
+                                    if repaired_plan.get("action") != "edit":
+                                        raise ValueError("Repair did not return a valid edit plan.")
+                                    repaired_plan = auto_resolve_edit_target(df, repaired_plan, command)
+                                    validate_plan_columns(df, repaired_plan)
+                                    new_df, count, details = execute_edit(df, repaired_plan)
+                                    plan = repaired_plan
+                                st.session_state.pending_edit = new_df
+                                st.session_state.edit_count = count
+                                st.session_state.edit_summary = plan.get("summary", "Update prepared")
+                                st.session_state.edit_details = details
+                                st.session_state.last_result = None
+                            else:
+                                st.session_state.last_result = ("message", plan.get("summary", "I couldn't safely interpret that request. Please rephrase it."), "Response")
+                except Exception as exc:
+                    # Log the technical detail server-side for debugging; keep the interface concise.
+                    print(f"[Universal Excel AI backend validation/recovery] {type(exc).__name__}: {exc}")
+                    st.error(f"Command failed: {type(exc).__name__}: {exc}")
+                    st.caption("No change was applied. This displays the real error to help troubleshoot instead of hiding it behind a generic message.")
 
-        data, mime, filename = make_download(st.session_state.dataset, st.session_state.file_name)
-        st.download_button("Download current dataset", data=data, file_name=filename, mime=mime)
+            result_state = st.session_state.get("last_result")
+            if result_state:
+                kind, result, summary = result_state
+                st.write(summary)
+                if kind in ("lookup", "analysis"):
+                    st.caption(f"Result: {len(result):,} rows")
+                    st.dataframe(result.head(200), use_container_width=True)
+                elif kind == "chart":
+                    try:
+                        chart_plan, chart_data = result
+                        chart_result(chart_data, chart_plan)
+                    except Exception as exc:
+                        st.warning(str(exc))
+                else:
+                    st.write(result)
+
+            pending = st.session_state.get("pending_edit")
+            if pending is not None:
+                st.success(f"{st.session_state.edit_summary} · Records affected: {st.session_state.edit_count:,}")
+                details = st.session_state.get("edit_details")
+                if details is not None and not details.empty:
+                    st.dataframe(details.head(100), use_container_width=True)
+                st.dataframe(pending.head(100), use_container_width=True)
+                if st.button("Apply update", type="primary"):
+                    committed = pending.copy(deep=True)
+                    history = st.session_state.get("history", [st.session_state.dataset.copy(deep=True)])
+                    history_index = int(st.session_state.get("history_index", len(history) - 1))
+                    # If user undid then makes a new change, discard the obsolete redo branch.
+                    history = history[:history_index + 1]
+                    history.append(committed.copy(deep=True))
+                    # Keep the newest 50 versions to control server memory use.
+                    if len(history) > 50:
+                        history = history[-50:]
+                    st.session_state.history = history
+                    st.session_state.history_index = len(history) - 1
+                    st.session_state.dataset = committed
+                    st.session_state.pending_edit = None
+                    audit = st.session_state.setdefault("audit_log", [])
+                    details_for_log = st.session_state.get("edit_details")
+                    audit.append({
+                        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "command": st.session_state.get("current_command", "Manual update"),
+                        "summary": st.session_state.get("edit_summary", "Update applied"),
+                        "affected": int(st.session_state.get("edit_count", 0)),
+                        "details": details_for_log.astype(object).where(pd.notna(details_for_log), None).to_dict("records") if isinstance(details_for_log, pd.DataFrame) and not details_for_log.empty else [],
+                    })
+                    st.session_state.audit_log = audit[-200:]
+                    st.session_state.last_result = ("message", "Update applied and saved to backend history. Use Undo/Redo arrows to move between versions.", "Done")
+                    st.rerun()
+
+            # Undo/redo operates on backend DataFrame snapshots. The user sees only
+            # a short status message after clicking an arrow; no history dump is shown.
+            history = st.session_state.get("history", [st.session_state.dataset.copy(deep=True)])
+            history_index = int(st.session_state.get("history_index", len(history) - 1))
+            st.caption(f"Version {history_index + 1} of {len(history)}")
+            undo_col, redo_col = st.columns(2)
+            with undo_col:
+                if st.button("← Undo", disabled=history_index <= 0, use_container_width=True):
+                    history_index -= 1
+                    st.session_state.history_index = history_index
+                    st.session_state.dataset = history[history_index].copy(deep=True)
+                    st.session_state.pending_edit = None
+                    st.session_state.setdefault("audit_log", []).append({
+                        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "command": "Undo button",
+                        "summary": f"Restored version {history_index + 1}",
+                        "affected": 0,
+                        "details": [],
+                    })
+                    st.session_state.audit_log = st.session_state.audit_log[-200:]
+                    st.session_state.last_result = ("message", "Undo completed. Previous dataset version restored.", "Undo")
+                    st.rerun()
+            with redo_col:
+                if st.button("Redo →", disabled=history_index >= len(history) - 1, use_container_width=True):
+                    history_index += 1
+                    st.session_state.history_index = history_index
+                    st.session_state.dataset = history[history_index].copy(deep=True)
+                    st.session_state.pending_edit = None
+                    st.session_state.setdefault("audit_log", []).append({
+                        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "command": "Redo button",
+                        "summary": f"Restored version {history_index + 1}",
+                        "affected": 0,
+                        "details": [],
+                    })
+                    st.session_state.audit_log = st.session_state.audit_log[-200:]
+                    st.session_state.last_result = ("message", "Redo completed. Next dataset version restored.", "Redo")
+                    st.rerun()
+
+            data, mime, filename = make_download(st.session_state.dataset, st.session_state.file_name)
+            st.download_button("Download current dataset", data=data, file_name=filename, mime=mime)
+
+        with history_tab:
+            st.subheader("Change history")
+            st.caption("This tab is optional: change details are shown only here. The log records successfully applied updates, not uncommitted previews.")
+            audit_log = st.session_state.get("audit_log", [])
+            if audit_log:
+                overview = pd.DataFrame([
+                    {"#": i + 1, "Time": item.get("timestamp", ""), "Command": item.get("command", ""),
+                     "Change": item.get("summary", ""), "Affected": item.get("affected", 0)}
+                    for i, item in enumerate(audit_log)
+                ])
+                st.dataframe(overview, use_container_width=True, hide_index=True)
+                selected = st.selectbox(
+                    "Open change details",
+                    options=list(range(len(audit_log))),
+                    format_func=lambda i: f"{i + 1}. {audit_log[i].get('timestamp', '')} — {audit_log[i].get('summary', 'Update')}",
+                    key="history_detail_selection",
+                )
+                selected_item = audit_log[selected]
+                st.markdown(f"**Command:** {selected_item.get('command', '')}")
+                st.markdown(f"**Result:** {selected_item.get('summary', '')} · **Affected:** {selected_item.get('affected', 0)}")
+                detail_records = selected_item.get("details", [])
+                if detail_records:
+                    st.dataframe(pd.DataFrame(detail_records), use_container_width=True, hide_index=True)
+                else:
+                    st.caption("No cell-level detail was recorded for this operation.")
+                if st.button("Clear change history", key="clear_audit_history"):
+                    st.session_state.audit_log = []
+                    st.session_state.pop("history_detail_selection", None)
+                    st.success("Visible change history cleared. Undo/Redo version snapshots are preserved.")
+                    st.rerun()
+            else:
+                st.info("No applied changes have been recorded yet.")
+                if st.button("Clear change history", key="clear_audit_history_empty", disabled=True):
+                    pass
+
+            backup_bytes, backup_name = make_backup_zip(
+                st.session_state.dataset,
+                st.session_state.file_name,
+                st.session_state.get("audit_log", []),
+            )
+            st.download_button(
+                "Download backup (workbook + history)",
+                data=backup_bytes,
+                file_name=backup_name,
+                mime="application/zip",
+                help="Downloads a ZIP containing the current Excel/CSV data and the change-history JSON log.",
+                use_container_width=True,
+            )
+            st.caption("Backup includes the current dataset and the visible audit log. Undo/Redo snapshots remain in the active Streamlit session and are not included.")
     except Exception as exc:
         st.error(f"File processing failed: {exc}")
 else:
